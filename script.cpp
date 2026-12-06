@@ -788,8 +788,8 @@ void ScriptMain()
         {
             g_keyWasPressed = true;
 
-            if 
-            (UI::IS_PAUSE_MENU_ACTIVE()))
+            if (UI::IS_PAUSE_MENU_ACTIVE())
+                continue;
 
             Vehicle targetVeh = 0;
 
