@@ -1,29 +1,28 @@
 #include "script.h"
 #include <windows.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 struct SavedVehicleData
 {
     bool valid;
     DWORD model;
-    float homeX, homeY, homeZ, homeHeading;
+    float homeX;
+    float homeY;
+    float homeZ;
+    float homeHeading;
 
-    int primaryColor, secondaryColor;
-    int pearlColor, wheelColor;
-    int mod1a, mod1b, mod1c;
-    int mod2a, mod2b;
-    bool hasCustomPrimary, hasCustomSecondary;
-    int customPrimR, customPrimG, customPrimB;
-    int customSecR, customSecG, customSecB;
+    int primaryColor;
+    int secondaryColor;
+    int pearlColor;
+    int wheelColor;
 
     int wheelType;
     int windowTint;
     int plateIndex;
     char plateText[16];
     int livery;
-    int interiorColor;
-    int dashboardColor;
 
     bool bulletproofTires;
     bool customTires;
@@ -31,13 +30,12 @@ struct SavedVehicleData
     bool turbo;
     bool xenon;
     bool tireSmokeToggle;
-    int smokeR, smokeG, smokeB;
-
-    bool neonEnabled[4];
-    int neonR, neonG, neonB;
+    int smokeR;
+    int smokeG;
+    int smokeB;
 
     int mods[50];
-    int extras[15];
+    int extras[16];
 };
 
 static SavedVehicleData g_slots[3];
@@ -48,30 +46,12 @@ static bool g_keyWasPressed = false;
 static bool g_wasPlayerInActiveVeh = false;
 static bool g_wasDeadOrArrested = false;
 static DWORD g_wreckDetectedTime = 0;
-static char g_iniPath[MAX_PATH] = { 0 };
-
-void InitIniPath()
-{
-    if (g_iniPath[0] != '\0')
-        return;
-
-    HMODULE hMod = NULL;
-    GetModuleHandleExA(
-        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-        GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-        (LPCSTR)&InitIniPath,
-        &hMod
-    );
-    GetModuleFileNameA(hMod, g_iniPath, MAX_PATH);
-    char* dot = strrchr(g_iniPath, '.');
-    if (dot)
-        strcpy_s(dot, MAX_PATH - (dot - g_iniPath), ".ini");
-    else
-        strcat_s(g_iniPath, MAX_PATH, ".ini");
-}
+static const char* g_iniPath = ".\\PersonalVehicle.ini";
 
 void ShowNotification(const char* text)
 {
+    if (!text)
+        return;
     UI::_SET_NOTIFICATION_TEXT_ENTRY((char*)"STRING");
     UI::_ADD_TEXT_COMPONENT_STRING((char*)text);
     UI::_DRAW_NOTIFICATION(false, false);
@@ -95,9 +75,9 @@ int GetCurrentProtagonistSlot()
 
 int GetProtagonistBlipColor(int slot)
 {
-    if (slot == 0) return 42;
-    if (slot == 1) return 43;
-    if (slot == 2) return 44;
+    if (slot == 0) return 42; // Michael Blue
+    if (slot == 1) return 43; // Franklin Green
+    if (slot == 2) return 44; // Trevor Orange
     return 3;
 }
 
@@ -110,22 +90,22 @@ const char* GetSlotSection(int slot)
 
 void WriteIntIni(const char* sec, const char* key, int val)
 {
-    char buf[32];
-    sprintf_s(buf, "%d", val);
+    char buf[32] = { 0 };
+    sprintf_s(buf, sizeof(buf), "%d", val);
     WritePrivateProfileStringA(sec, key, buf, g_iniPath);
 }
 
 void WriteUIntIni(const char* sec, const char* key, DWORD val)
 {
-    char buf[32];
-    sprintf_s(buf, "%u", (unsigned int)val);
+    char buf[32] = { 0 };
+    sprintf_s(buf, sizeof(buf), "%u", (unsigned int)val);
     WritePrivateProfileStringA(sec, key, buf, g_iniPath);
 }
 
 void WriteFloatIni(const char* sec, const char* key, float val)
 {
-    char buf[48];
-    sprintf_s(buf, "%.4f", val);
+    char buf[48] = { 0 };
+    sprintf_s(buf, sizeof(buf), "%.4f", val);
     WritePrivateProfileStringA(sec, key, buf, g_iniPath);
 }
 
@@ -136,27 +116,27 @@ int ReadIntIni(const char* sec, const char* key, int defVal)
 
 DWORD ReadUIntIni(const char* sec, const char* key, DWORD defVal)
 {
-    char buf[32], defBuf[32];
-    sprintf_s(defBuf, "%u", (unsigned int)defVal);
-    GetPrivateProfileStringA(
-        sec, key, defBuf, buf, sizeof(buf), g_iniPath
-    );
+    char buf[32] = { 0 };
+    char defBuf[32] = { 0 };
+    sprintf_s(defBuf, sizeof(defBuf), "%u", (unsigned int)defVal);
+    GetPrivateProfileStringA(sec, key, defBuf, buf, sizeof(buf), g_iniPath);
     return (DWORD)strtoul(buf, NULL, 10);
 }
 
 float ReadFloatIni(const char* sec, const char* key, float defVal)
 {
-    char buf[48], defBuf[48];
-    sprintf_s(defBuf, "%.4f", defVal);
-    GetPrivateProfileStringA(
-        sec, key, defBuf, buf, sizeof(buf), g_iniPath
-    );
+    char buf[48] = { 0 };
+    char defBuf[48] = { 0 };
+    sprintf_s(defBuf, sizeof(defBuf), "%.4f", defVal);
+    GetPrivateProfileStringA(sec, key, defBuf, buf, sizeof(buf), g_iniPath);
     return (float)atof(buf);
 }
 
 void SaveSlotToIni(int slot)
 {
-    InitIniPath();
+    if (slot < 0 || slot >= 3)
+        return;
+
     const char* sec = GetSlotSection(slot);
     SavedVehicleData& d = g_slots[slot];
 
@@ -174,29 +154,12 @@ void SaveSlotToIni(int slot)
     WriteIntIni(sec, "SecondaryColor", d.secondaryColor);
     WriteIntIni(sec, "PearlColor", d.pearlColor);
     WriteIntIni(sec, "WheelColor", d.wheelColor);
-    WriteIntIni(sec, "Mod1A", d.mod1a);
-    WriteIntIni(sec, "Mod1B", d.mod1b);
-    WriteIntIni(sec, "Mod1C", d.mod1c);
-    WriteIntIni(sec, "Mod2A", d.mod2a);
-    WriteIntIni(sec, "Mod2B", d.mod2b);
-
-    WriteIntIni(sec, "HasCustomPrimary", d.hasCustomPrimary ? 1 : 0);
-    WriteIntIni(sec, "CustomPrimR", d.customPrimR);
-    WriteIntIni(sec, "CustomPrimG", d.customPrimG);
-    WriteIntIni(sec, "CustomPrimB", d.customPrimB);
-
-    WriteIntIni(sec, "HasCustomSecondary", d.hasCustomSecondary ? 1 : 0);
-    WriteIntIni(sec, "CustomSecR", d.customSecR);
-    WriteIntIni(sec, "CustomSecG", d.customSecG);
-    WriteIntIni(sec, "CustomSecB", d.customSecB);
 
     WriteIntIni(sec, "WheelType", d.wheelType);
     WriteIntIni(sec, "WindowTint", d.windowTint);
     WriteIntIni(sec, "PlateIndex", d.plateIndex);
     WritePrivateProfileStringA(sec, "PlateText", d.plateText, g_iniPath);
     WriteIntIni(sec, "Livery", d.livery);
-    WriteIntIni(sec, "InteriorColor", d.interiorColor);
-    WriteIntIni(sec, "DashboardColor", d.dashboardColor);
 
     WriteIntIni(sec, "BulletproofTires", d.bulletproofTires ? 1 : 0);
     WriteIntIni(sec, "CustomTires", d.customTires ? 1 : 0);
@@ -208,39 +171,34 @@ void SaveSlotToIni(int slot)
     WriteIntIni(sec, "SmokeG", d.smokeG);
     WriteIntIni(sec, "SmokeB", d.smokeB);
 
-    for (int i = 0; i < 4; i++)
-    {
-        char key[16];
-        sprintf_s(key, "Neon%d", i);
-        WriteIntIni(sec, key, d.neonEnabled[i] ? 1 : 0);
-    }
-    WriteIntIni(sec, "NeonR", d.neonR);
-    WriteIntIni(sec, "NeonG", d.neonG);
-    WriteIntIni(sec, "NeonB", d.neonB);
-
     for (int i = 0; i < 50; i++)
     {
-        char key[16];
-        sprintf_s(key, "Mod%d", i);
+        char key[16] = { 0 };
+        sprintf_s(key, sizeof(key), "Mod%d", i);
         WriteIntIni(sec, key, d.mods[i]);
     }
 
     for (int i = 1; i <= 14; i++)
     {
-        char key[16];
-        sprintf_s(key, "Extra%d", i);
+        char key[16] = { 0 };
+        sprintf_s(key, sizeof(key), "Extra%d", i);
         WriteIntIni(sec, key, d.extras[i]);
     }
 }
 
 void LoadAllSlotsFromIni()
 {
-    InitIniPath();
     for (int s = 0; s < 3; s++)
     {
         const char* sec = GetSlotSection(s);
         SavedVehicleData& d = g_slots[s];
         memset(&d, 0, sizeof(SavedVehicleData));
+        strcpy_s(d.plateText, sizeof(d.plateText), "PERSONAL");
+
+        for (int i = 0; i < 50; i++)
+            d.mods[i] = -1;
+        for (int i = 0; i < 16; i++)
+            d.extras[i] = -1;
 
         d.valid = (ReadIntIni(sec, "Valid", 0) != 0);
         if (!d.valid)
@@ -262,32 +220,13 @@ void LoadAllSlotsFromIni()
         d.secondaryColor = ReadIntIni(sec, "SecondaryColor", 0);
         d.pearlColor = ReadIntIni(sec, "PearlColor", 0);
         d.wheelColor = ReadIntIni(sec, "WheelColor", 0);
-        d.mod1a = ReadIntIni(sec, "Mod1A", 0);
-        d.mod1b = ReadIntIni(sec, "Mod1B", 0);
-        d.mod1c = ReadIntIni(sec, "Mod1C", 0);
-        d.mod2a = ReadIntIni(sec, "Mod2A", 0);
-        d.mod2b = ReadIntIni(sec, "Mod2B", 0);
-
-        d.hasCustomPrimary = (ReadIntIni(sec, "HasCustomPrimary", 0) != 0);
-        d.customPrimR = ReadIntIni(sec, "CustomPrimR", 0);
-        d.customPrimG = ReadIntIni(sec, "CustomPrimG", 0);
-        d.customPrimB = ReadIntIni(sec, "CustomPrimB", 0);
-
-        d.hasCustomSecondary = (ReadIntIni(sec, "HasCustomSecondary", 0) != 0);
-        d.customSecR = ReadIntIni(sec, "CustomSecR", 0);
-        d.customSecG = ReadIntIni(sec, "CustomSecG", 0);
-        d.customSecB = ReadIntIni(sec, "CustomSecB", 0);
 
         d.wheelType = ReadIntIni(sec, "WheelType", 0);
-        d.windowTint = ReadIntIni(sec, "WindowTint", 0);
+        d.windowTint = ReadIntIni(sec, "WindowTint", -1);
         d.plateIndex = ReadIntIni(sec, "PlateIndex", 0);
-        GetPrivateProfileStringA(
-            sec, "PlateText", "PERSONAL",
-            d.plateText, sizeof(d.plateText), g_iniPath
-        );
+        GetPrivateProfileStringA(sec, "PlateText", "PERSONAL", d.plateText, sizeof(d.plateText), g_iniPath);
+        d.plateText[15] = '\0';
         d.livery = ReadIntIni(sec, "Livery", -1);
-        d.interiorColor = ReadIntIni(sec, "InteriorColor", -1);
-        d.dashboardColor = ReadIntIni(sec, "DashboardColor", -1);
 
         d.bulletproofTires = (ReadIntIni(sec, "BulletproofTires", 0) != 0);
         d.customTires = (ReadIntIni(sec, "CustomTires", 0) != 0);
@@ -299,35 +238,27 @@ void LoadAllSlotsFromIni()
         d.smokeG = ReadIntIni(sec, "SmokeG", 255);
         d.smokeB = ReadIntIni(sec, "SmokeB", 255);
 
-        for (int i = 0; i < 4; i++)
-        {
-            char key[16];
-            sprintf_s(key, "Neon%d", i);
-            d.neonEnabled[i] = (ReadIntIni(sec, key, 0) != 0);
-        }
-        d.neonR = ReadIntIni(sec, "NeonR", 255);
-        d.neonG = ReadIntIni(sec, "NeonG", 255);
-        d.neonB = ReadIntIni(sec, "NeonB", 255);
-
         for (int i = 0; i < 50; i++)
         {
-            char key[16];
-            sprintf_s(key, "Mod%d", i);
+            char key[16] = { 0 };
+            sprintf_s(key, sizeof(key), "Mod%d", i);
             d.mods[i] = ReadIntIni(sec, key, -1);
         }
 
         for (int i = 1; i <= 14; i++)
         {
-            char key[16];
-            sprintf_s(key, "Extra%d", i);
+            char key[16] = { 0 };
+            sprintf_s(key, sizeof(key), "Extra%d", i);
             d.extras[i] = ReadIntIni(sec, key, -1);
         }
     }
 }
 
-void CaptureVehicleCustomization(
-    Vehicle veh, SavedVehicleData& d, bool updateHomeCoords)
+void CaptureVehicleCustomization(Vehicle veh, SavedVehicleData& d, bool updateHomeCoords)
 {
+    if (!ENTITY::DOES_ENTITY_EXIST(veh))
+        return;
+
     d.valid = true;
     d.model = ENTITY::GET_ENTITY_MODEL(veh);
 
@@ -342,43 +273,31 @@ void CaptureVehicleCustomization(
 
     VEHICLE::GET_VEHICLE_COLOURS(veh, &d.primaryColor, &d.secondaryColor);
     VEHICLE::GET_VEHICLE_EXTRA_COLOURS(veh, &d.pearlColor, &d.wheelColor);
-    VEHICLE::GET_VEHICLE_MOD_COLOR_1(veh, &d.mod1a, &d.mod1b, &d.mod1c);
-    VEHICLE::GET_VEHICLE_MOD_COLOR_2(veh, &d.mod2a, &d.mod2b);
-
-    d.hasCustomPrimary =
-        (VEHICLE::GET_IS_VEHICLE_PRIMARY_COLOUR_CUSTOM(veh) != 0);
-    if (d.hasCustomPrimary)
-    {
-        VEHICLE::GET_VEHICLE_CUSTOM_PRIMARY_COLOUR(
-            veh, &d.customPrimR, &d.customPrimG, &d.customPrimB
-        );
-    }
-
-    d.hasCustomSecondary =
-        (VEHICLE::GET_IS_VEHICLE_SECONDARY_COLOUR_CUSTOM(veh) != 0);
-    if (d.hasCustomSecondary)
-    {
-        VEHICLE::GET_VEHICLE_CUSTOM_SECONDARY_COLOUR(
-            veh, &d.customSecR, &d.customSecG, &d.customSecB
-        );
-    }
 
     d.wheelType = VEHICLE::GET_VEHICLE_WHEEL_TYPE(veh);
     d.windowTint = VEHICLE::GET_VEHICLE_WINDOW_TINT(veh);
     d.plateIndex = VEHICLE::GET_VEHICLE_NUMBER_PLATE_TEXT_INDEX(veh);
 
     char* plate = VEHICLE::GET_VEHICLE_NUMBER_PLATE_TEXT(veh);
-    if (plate)
-        strncpy_s(d.plateText, sizeof(d.plateText), plate, _TRUNCATE);
+    if (plate && plate[0] != '\0')
+    {
+        int outIdx = 0;
+        for (int i = 0; plate[i] != '\0' && outIdx < 8; i++)
+        {
+            unsigned char c = (unsigned char)plate[i];
+            if (c >= 32 && c <= 126)
+                d.plateText[outIdx++] = (char)c;
+        }
+        d.plateText[outIdx] = '\0';
+        if (outIdx == 0)
+            strcpy_s(d.plateText, sizeof(d.plateText), "PERSONAL");
+    }
     else
+    {
         strcpy_s(d.plateText, sizeof(d.plateText), "PERSONAL");
+    }
 
     d.livery = VEHICLE::GET_VEHICLE_LIVERY(veh);
-
-    d.interiorColor = -1;
-    d.dashboardColor = -1;
-    invoke<Void>(0x7D1464D472D32136, veh, &d.interiorColor);
-    invoke<Void>(0xB7635E80A5C31BFF, veh, &d.dashboardColor);
 
     d.bulletproofTires = (VEHICLE::GET_VEHICLE_TYRES_CAN_BURST(veh) == 0);
     d.customTires = (VEHICLE::GET_VEHICLE_MOD_VARIATION(veh, 23) != 0);
@@ -387,18 +306,16 @@ void CaptureVehicleCustomization(
     d.turbo = (VEHICLE::IS_TOGGLE_MOD_ON(veh, 18) != 0);
     d.tireSmokeToggle = (VEHICLE::IS_TOGGLE_MOD_ON(veh, 20) != 0);
     d.xenon = (VEHICLE::IS_TOGGLE_MOD_ON(veh, 22) != 0);
-    VEHICLE::GET_VEHICLE_TYRE_SMOKE_COLOR(
-        veh, &d.smokeR, &d.smokeG, &d.smokeB
-    );
-
-    for (int i = 0; i < 4; i++)
-        d.neonEnabled[i] = (VEHICLE::_IS_VEHICLE_NEON_LIGHT_ENABLED(veh, i) != 0);
-    VEHICLE::_GET_VEHICLE_NEON_LIGHTS_COLOUR(
-        veh, &d.neonR, &d.neonG, &d.neonB
-    );
+    VEHICLE::GET_VEHICLE_TYRE_SMOKE_COLOR(veh, &d.smokeR, &d.smokeG, &d.smokeB);
 
     for (int i = 0; i < 50; i++)
-        d.mods[i] = VEHICLE::GET_VEHICLE_MOD(veh, i);
+    {
+        int numMods = VEHICLE::GET_NUM_VEHICLE_MODS(veh, i);
+        if (numMods > 0)
+            d.mods[i] = VEHICLE::GET_VEHICLE_MOD(veh, i);
+        else
+            d.mods[i] = -1;
+    }
 
     for (int i = 1; i <= 14; i++)
     {
@@ -411,17 +328,21 @@ void CaptureVehicleCustomization(
 
 void ApplyPersonalVehicleFlags(Vehicle veh)
 {
+    if (!ENTITY::DOES_ENTITY_EXIST(veh))
+        return;
+
     ENTITY::SET_ENTITY_AS_MISSION_ENTITY(veh, true, true);
     VEHICLE::SET_VEHICLE_HAS_BEEN_OWNED_BY_PLAYER(veh, true);
     VEHICLE::SET_VEHICLE_NEEDS_TO_BE_HOTWIRED(veh, false);
     VEHICLE::SET_VEHICLE_ALARM(veh, false);
     VEHICLE::SET_VEHICLE_DOORS_LOCKED(veh, 1);
-    invoke<Void>(0xDBC631F109350B8C, veh, true);
-    invoke<Void>(0xAD2D28A1AFDFF131, veh, false);
 }
 
 void ApplyVehicleCustomization(Vehicle veh, const SavedVehicleData& d)
 {
+    if (!ENTITY::DOES_ENTITY_EXIST(veh))
+        return;
+
     VEHICLE::SET_VEHICLE_MOD_KIT(veh, 0);
 
     for (int i = 1; i <= 14; i++)
@@ -436,7 +357,9 @@ void ApplyVehicleCustomization(Vehicle veh, const SavedVehicleData& d)
     {
         if (i == 18 || i == 20 || i == 22)
             continue;
-        if (d.mods[i] >= 0)
+
+        int numMods = VEHICLE::GET_NUM_VEHICLE_MODS(veh, i);
+        if (d.mods[i] >= 0 && d.mods[i] < numMods)
         {
             BOOL var = FALSE;
             if (i == 23) var = d.customTires ? TRUE : FALSE;
@@ -449,56 +372,25 @@ void ApplyVehicleCustomization(Vehicle veh, const SavedVehicleData& d)
     VEHICLE::TOGGLE_VEHICLE_MOD(veh, 20, d.tireSmokeToggle);
     VEHICLE::TOGGLE_VEHICLE_MOD(veh, 22, d.xenon);
 
-    if (d.mod1a >= 0)
-        VEHICLE::SET_VEHICLE_MOD_COLOR_1(veh, d.mod1a, d.mod1b, d.mod1c);
-    if (d.mod2a >= 0)
-        VEHICLE::SET_VEHICLE_MOD_COLOR_2(veh, d.mod2a, d.mod2b);
-
     VEHICLE::SET_VEHICLE_COLOURS(veh, d.primaryColor, d.secondaryColor);
     VEHICLE::SET_VEHICLE_EXTRA_COLOURS(veh, d.pearlColor, d.wheelColor);
 
-    if (d.hasCustomPrimary)
-    {
-        VEHICLE::SET_VEHICLE_CUSTOM_PRIMARY_COLOUR(
-            veh, d.customPrimR, d.customPrimG, d.customPrimB
-        );
-    }
-    else
-    {
-        VEHICLE::CLEAR_VEHICLE_CUSTOM_PRIMARY_COLOUR(veh);
-    }
-
-    if (d.hasCustomSecondary)
-    {
-        VEHICLE::SET_VEHICLE_CUSTOM_SECONDARY_COLOUR(
-            veh, d.customSecR, d.customSecG, d.customSecB
-        );
-    }
-    else
-    {
-        VEHICLE::CLEAR_VEHICLE_CUSTOM_SECONDARY_COLOUR(veh);
-    }
-
-    if (d.interiorColor >= 0)
-        invoke<Void>(0xF40DD601A65F7F19, veh, d.interiorColor);
-    if (d.dashboardColor >= 0)
-        invoke<Void>(0x6089CDF6A57F326C, veh, d.dashboardColor);
-
-    if (d.windowTint >= 0)
+    if (d.windowTint >= 0 && d.windowTint <= 6)
         VEHICLE::SET_VEHICLE_WINDOW_TINT(veh, d.windowTint);
 
     VEHICLE::SET_VEHICLE_NUMBER_PLATE_TEXT_INDEX(veh, d.plateIndex);
-    VEHICLE::SET_VEHICLE_NUMBER_PLATE_TEXT(veh, (char*)d.plateText);
+    if (d.plateText[0] != '\0')
+        VEHICLE::SET_VEHICLE_NUMBER_PLATE_TEXT(veh, (char*)d.plateText);
 
     if (d.livery >= 0)
-        VEHICLE::SET_VEHICLE_LIVERY(veh, d.livery);
+    {
+        int liveryCount = VEHICLE::GET_VEHICLE_LIVERY_COUNT(veh);
+        if (liveryCount > 0 && d.livery < liveryCount)
+            VEHICLE::SET_VEHICLE_LIVERY(veh, d.livery);
+    }
 
     VEHICLE::SET_VEHICLE_TYRES_CAN_BURST(veh, !d.bulletproofTires);
     VEHICLE::SET_VEHICLE_TYRE_SMOKE_COLOR(veh, d.smokeR, d.smokeG, d.smokeB);
-
-    for (int i = 0; i < 4; i++)
-        VEHICLE::_SET_VEHICLE_NEON_LIGHT_ENABLED(veh, i, d.neonEnabled[i]);
-    VEHICLE::_SET_VEHICLE_NEON_LIGHTS_COLOUR(veh, d.neonR, d.neonG, d.neonB);
 
     VEHICLE::SET_VEHICLE_DIRT_LEVEL(veh, 0.0f);
     VEHICLE::SET_VEHICLE_FIXED(veh);
@@ -531,17 +423,16 @@ void UpdateBlipVisibility(Ped playerPed, int slot)
     if (g_activeBlip == 0 || !UI::DOES_BLIP_EXIST(g_activeBlip))
     {
         g_activeBlip = UI::ADD_BLIP_FOR_ENTITY(g_activeVeh);
-        Hash model = ENTITY::GET_ENTITY_MODEL(g_activeVeh);
-        bool isBike = VEHICLE::IS_THIS_MODEL_A_BIKE(model) ||
-                      VEHICLE::IS_THIS_MODEL_A_BICYCLE(model);
-        int sprite = isBike ? 226 : 225;
-        UI::SET_BLIP_SPRITE(g_activeBlip, sprite);
-        UI::SET_BLIP_COLOUR(g_activeBlip, GetProtagonistBlipColor(slot));
-        UI::SET_BLIP_AS_SHORT_RANGE(g_activeBlip, false);
-
-        invoke<Void>(0xF9113A30DE5C6670, (char*)"STRING");
-        UI::_ADD_TEXT_COMPONENT_STRING((char*)"Personal Vehicle");
-        invoke<Void>(0xBC38B49BCB83BC9B, g_activeBlip);
+        if (g_activeBlip != 0 && UI::DOES_BLIP_EXIST(g_activeBlip))
+        {
+            Hash model = ENTITY::GET_ENTITY_MODEL(g_activeVeh);
+            bool isBike = VEHICLE::IS_THIS_MODEL_A_BIKE(model) ||
+                          VEHICLE::IS_THIS_MODEL_A_BICYCLE(model);
+            int sprite = isBike ? 226 : 225;
+            UI::SET_BLIP_SPRITE(g_activeBlip, sprite);
+            UI::SET_BLIP_COLOUR(g_activeBlip, GetProtagonistBlipColor(slot));
+            UI::SET_BLIP_AS_SHORT_RANGE(g_activeBlip, false);
+        }
     }
 }
 
@@ -560,6 +451,8 @@ void DespawnActiveVehicleInstance()
 
 void FlashVehicleLights(Vehicle veh)
 {
+    if (!ENTITY::DOES_ENTITY_EXIST(veh))
+        return;
     VEHICLE::SET_VEHICLE_LIGHTS(veh, 2);
     WAIT(150);
     if (ENTITY::DOES_ENTITY_EXIST(veh))
@@ -568,6 +461,9 @@ void FlashVehicleLights(Vehicle veh)
 
 bool SpawnPersonalVehicleAtHome(int slot)
 {
+    if (slot < 0 || slot >= 3)
+        return false;
+
     SavedVehicleData& d = g_slots[slot];
     if (!d.valid || d.model == 0)
         return false;
@@ -614,7 +510,7 @@ bool SpawnPersonalVehicleAtHome(int slot)
 
 void ClaimPersonalVehicle(int slot, Vehicle veh)
 {
-    if (!ENTITY::DOES_ENTITY_EXIST(veh))
+    if (slot < 0 || slot >= 3 || !ENTITY::DOES_ENTITY_EXIST(veh))
         return;
 
     if (g_activeVeh != 0 && g_activeVeh != veh)
@@ -640,6 +536,9 @@ void ClaimPersonalVehicle(int slot, Vehicle veh)
 
 void ReleasePersonalVehicle(int slot)
 {
+    if (slot < 0 || slot >= 3)
+        return;
+
     RemoveActiveBlip();
     if (g_activeVeh != 0 && ENTITY::DOES_ENTITY_EXIST(g_activeVeh))
     {
@@ -678,10 +577,7 @@ bool IsVehicleDestroyedOrDrowned(Vehicle veh)
 void ScriptMain()
 {
     LoadAllSlotsFromIni();
-
-    while (DLC2::GET_IS_LOADING_SCREEN_ACTIVE())
-        WAIT(500);
-    WAIT(1500);
+    WAIT(3500);
 
     while (true)
     {
@@ -703,7 +599,7 @@ void ScriptMain()
         }
 
         int currentSlot = GetCurrentProtagonistSlot();
-        if (currentSlot < 0)
+        if (currentSlot < 0 || currentSlot >= 3)
             continue;
 
         if (currentSlot != g_activeSlot)
