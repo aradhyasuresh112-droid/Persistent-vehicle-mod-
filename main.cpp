@@ -1,14 +1,15 @@
 #include "main.h"
 #include "script.h"
 
-void PvRecordModuleHandle(HMODULE hMod);
+HMODULE g_hModule = NULL;
 
 BOOL APIENTRY DllMain(HMODULE hInstance, DWORD reason, LPVOID lpReserved)
 {
     switch (reason)
     {
     case DLL_PROCESS_ATTACH:
-        PvRecordModuleHandle(hInstance);
+        g_hModule = hInstance;
+        DisableThreadLibraryCalls(hInstance);
         scriptRegister(hInstance, ScriptMain);
         break;
     case DLL_PROCESS_DETACH:
