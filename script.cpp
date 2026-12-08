@@ -3,565 +3,482 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 // ============================================================================
-// PersonalVehicle.asi - Universal Legacy & Enhanced Safe Edition
-// Zero-crash architecture:
-//   1. Uses ONLY base-game Day-1 ScriptHookV natives (100% compatible with
-//      all GTA V Legacy builds, GTA V Enhanced, and all ScriptHookV versions).
-//   2. Full SEH (__try/__except) crash guards around Win32 file/INI I/O.
-//   3. Anti-duplication via active handle + nearby world vehicle scan.
-//   4. Distance-based streaming (>250m despawn, <200m ground-collision spawn).
-//   5. Pauses streaming cleanly during missions & cutscenes.
-//   6. Mechanic delivery (N), Mors Mutual Insurance ($500), Door Lock (K).
+// PERSONAL VEHICLE MOD - UNIVERSAL CRASH-SAFE & MULTI-PATH PERSISTENT BUILD
+// Compatible with ALL GTA V Legacy & Enhanced builds and ALL ScriptHookV SDKs.
+// Zero raw native hashes, SEH-guarded native execution, atomic direct file I/O.
 // ============================================================================
 
-struct ModConfig
-{
-    int claimKey;
-    int deliverKey;
-    int lockKey;
-    bool enableBlip;
-    bool enableInsuranceFee;
-    int insuranceCost;
-    bool autoSaveOnExit;
-    bool lockDoorsOnClaim;
-};
+#define PV_MAGIC 0x50564D35 // 'PVM5'
+#define PV_VERSION 5
+#define MAX_SAVE_PATHS 4
 
+#pragma pack(push, 1)
 struct SavedVehicleData
 {
-    bool valid;
+    int valid;
     DWORD model;
-    float x;
-    float y;
-    float z;
-    float heading;
+    float x, y, z, heading;
 
-    int primaryColor;
-    int secondaryColor;
-    int pearlColor;
-    int wheelColor;
-    int mod1a;
-    int mod1b;
-    int mod1c;
-    int mod2a;
-    int mod2b;
+    int primaryColor, secondaryColor;
+    int pearlColor, wheelColor;
+    int mod1a, mod1b, mod1c;
+    int mod2a, mod2b;
 
-    bool hasCustomPrimary;
-    int customPrimR;
-    int customPrimG;
-    int customPrimB;
-
-    bool hasCustomSecondary;
-    int customSecR;
-    int customSecG;
-    int customSecB;
+    int hasCustomPrimary, hasCustomSecondary;
+    int customPrimR, customPrimG, customPrimB;
+    int customSecR, customSecG, customSecB;
 
     int wheelType;
     int windowTint;
     int plateIndex;
     char plateText[16];
     int livery;
-    int roofState;
 
-    bool bulletproofTires;
-    bool customTires;
-    bool customRearTires;
-    bool turbo;
-    bool xenon;
-    bool tireSmokeToggle;
-    int smokeR;
-    int smokeG;
-    int smokeB;
+    int bulletproofTires;
+    int customTires;
+    int customRearTires;
+    int turbo;
+    int xenon;
+    int tireSmokeToggle;
+    int smokeR, smokeG, smokeB;
 
-    bool neonEnabled[4];
-    int neonR;
-    int neonG;
-    int neonB;
-
-    bool doorsLocked;
+    int convertibleState; // -1 = not convertible, 0 = raised, 2 = lowered
+    int doorsLocked;      // 0 = unlocked, 1 = locked
 
     int mods[50];
-    int extras[15];
+    int extras[15];       // index 1..14 (-1 = N/A, 0 = off, 1 = on)
 };
 
-static ModConfig g_cfg;
+struct SaveFilePayload
+{
+    DWORD magic;
+    DWORD version;
+    SavedVehicleData slots[3];
+    DWORD checksum;
+};
+#pragma pack(pop)
+
+struct ModConfig
+{
+    int claimKey;
+    int deliverKey;
+    int lockKey;
+    int enableBlip;
+    int enableInsuranceFee;
+    int insuranceCost;
+    int autoSaveOnExit;
+};
+
 static SavedVehicleData g_slots[3];
+static ModConfig g_cfg = { 0x4C, 0x4E, 0x4B, 1, 1, 500, 0 }; // L, N, K; AutoSaveOnExit=0 keeps Home Spot fixed by default
 
 static Vehicle g_activeVeh = 0;
-static Blip g_activeBlip = 0;
-static bool g_blipIsEntity = false;
+static Blip g_entityBlip = 0;
+static Blip g_coordBlip = 0;
 static int g_activeSlot = -1;
 
-static bool g_claimKeyDown = false;
-static bool g_deliverKeyDown = false;
-static bool g_lockKeyDown = false;
-
-static bool g_wasPlayerInActiveVeh = false;
+static bool g_claimWasDown = false;
+static bool g_deliverWasDown = false;
+static bool g_lockWasDown = false;
+static bool g_wasInActiveVeh = false;
 static bool g_wasDeadOrArrested = false;
-static bool g_wreckNotified = false;
-static DWORD g_lastSpawnAttemptTick = 0;
-static DWORD g_lastMissionCheckTick = 0;
-static bool g_cachedMissionOrCutscene = false;
+static bool g_isDestroyedState = false;
+static DWORD g_wreckTime = 0;
+static DWORD g_lastStreamCheck = 0;
+static DWORD g_lastDiskVerify = 0;
 
-static char g_iniPath[MAX_PATH] = { 0 };
-static bool g_iniPathReady = false;
+static char g_savePaths[MAX_SAVE_PATHS][MAX_PATH];
+static int g_numSavePaths = 0;
+static char g_cfgPath[MAX_PATH] = { 0 };
 
 // ----------------------------------------------------------------------------
-// Safe String & INI Helpers (SEH protected, zero buffer overflows)
+// Checksum & Safe Helpers
 // ----------------------------------------------------------------------------
-
-void SafeCopyStr(char* dst, size_t dstSize, const char* src)
+static DWORD ComputeChecksum(const SavedVehicleData* slots)
 {
-    if (!dst || dstSize == 0)
-        return;
+    const unsigned char* bytes = (const unsigned char*)slots;
+    size_t len = sizeof(SavedVehicleData) * 3;
+    DWORD hash = 2166136261u;
+    for (size_t i = 0; i < len; i++)
+    {
+        hash ^= (DWORD)bytes[i];
+        hash *= 16777619u;
+    }
+    return hash;
+}
+
+static bool IsFiniteCoord(float v)
+{
+    return (v > -20000.0f && v < 20000.0f);
+}
+
+static float CalcDist3D(float x1, float y1, float z1, float x2, float y2, float z2)
+{
+    float dx = x1 - x2;
+    float dy = y1 - y2;
+    float dz = z1 - z2;
+    return sqrtf(dx * dx + dy * dy + dz * dz);
+}
+
+static void SanitizePlate(const char* src, char* dst)
+{
+    memset(dst, 0, 16);
     if (!src)
     {
-        dst[0] = '\0';
+        strcpy_s(dst, 16, "PERSONAL");
         return;
     }
-    strncpy_s(dst, dstSize, src, _TRUNCATE);
-    dst[dstSize - 1] = '\0';
-}
-
-void SanitizePlateText(const char* raw, char* outPlate, size_t outSize)
-{
-    if (!outPlate || outSize == 0)
-        return;
-
-    if (!raw || raw[0] == '\0')
+    int j = 0;
+    for (int i = 0; i < 8 && src[i] != '\0'; i++)
     {
-        SafeCopyStr(outPlate, outSize, "PERSONAL");
-        return;
-    }
-
-    size_t j = 0;
-    for (size_t i = 0; raw[i] != '\0' && j < 8 && j + 1 < outSize; i++)
-    {
-        unsigned char c = (unsigned char)raw[i];
-        if ((c >= '0' && c <= '9') ||
-            (c >= 'A' && c <= 'Z') ||
+        char c = src[i];
+        if ((c >= 'A' && c <= 'Z') ||
             (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') ||
             c == ' ')
         {
-            outPlate[j++] = (char)c;
+            dst[j++] = c;
         }
     }
-    outPlate[j] = '\0';
-
     if (j == 0)
-        SafeCopyStr(outPlate, outSize, "PERSONAL");
+        strcpy_s(dst, 16, "PERSONAL");
 }
 
-bool TestFileWritable(const char* path)
+// ----------------------------------------------------------------------------
+// Multi-Path Permanent Disk Storage (Survives PC, Program Files, & Emulators)
+// Writes direct binary files via CreateFileA + FlushFileBuffers (bypasses broken
+// Wine/Emulator INI caching and Program Files UAC blocks).
+// ----------------------------------------------------------------------------
+static void AddCandidateSaveDir(const char* dir)
 {
-    if (!path || path[0] == '\0')
-        return false;
+    if (!dir || dir[0] == '\0' || g_numSavePaths >= MAX_SAVE_PATHS)
+        return;
 
-    __try
+    CreateDirectoryA(dir, NULL);
+
+    char fullPath[MAX_PATH] = { 0 };
+    sprintf_s(fullPath, "%s\\PersonalVehicle_SaveV5.bin", dir);
+
+    for (int i = 0; i < g_numSavePaths; i++)
     {
-        HANDLE hFile = CreateFileA(
+        if (_stricmp(g_savePaths[i], fullPath) == 0)
+            return;
+    }
+
+    strcpy_s(g_savePaths[g_numSavePaths], MAX_PATH, fullPath);
+    g_numSavePaths++;
+}
+
+static void InitStoragePaths()
+{
+    if (g_numSavePaths > 0)
+        return;
+
+    // Path 1: Exact folder where PersonalVehicle.asi lives (Main GTA V directory)
+    if (g_hModule != NULL)
+    {
+        char modPath[MAX_PATH] = { 0 };
+        if (GetModuleFileNameA(g_hModule, modPath, MAX_PATH) > 0)
+        {
+            char* slash = strrchr(modPath, '\\');
+            if (slash)
+            {
+                *slash = '\0';
+                AddCandidateSaveDir(modPath);
+                sprintf_s(g_cfgPath, "%s\\PersonalVehicle.ini", modPath);
+            }
+        }
+    }
+
+    // Path 2: GTA5.exe directory
+    {
+        char exePath[MAX_PATH] = { 0 };
+        if (GetModuleFileNameA(NULL, exePath, MAX_PATH) > 0)
+        {
+            char* slash = strrchr(exePath, '\\');
+            if (slash)
+            {
+                *slash = '\0';
+                AddCandidateSaveDir(exePath);
+                if (g_cfgPath[0] == '\0')
+                    sprintf_s(g_cfgPath, "%s\\PersonalVehicle.ini", exePath);
+            }
+        }
+    }
+
+    // Path 3: %USERPROFILE%\Documents\Rockstar Games\GTA V (Persistent across PC & Winlator/GameHub)
+    {
+        char userProf[MAX_PATH] = { 0 };
+        if (GetEnvironmentVariableA("USERPROFILE", userProf, MAX_PATH) > 0)
+        {
+            char docDir[MAX_PATH] = { 0 };
+            sprintf_s(docDir, "%s\\Documents", userProf);
+            CreateDirectoryA(docDir, NULL);
+            sprintf_s(docDir, "%s\\Documents\\Rockstar Games", userProf);
+            CreateDirectoryA(docDir, NULL);
+            sprintf_s(docDir, "%s\\Documents\\Rockstar Games\\GTA V", userProf);
+            AddCandidateSaveDir(docDir);
+        }
+    }
+
+    // Path 4: %PUBLIC%\GTA5_PersonalVehicle (Never blocked by UAC or Defender Controlled Folders)
+    {
+        char pubDir[MAX_PATH] = { 0 };
+        if (GetEnvironmentVariableA("PUBLIC", pubDir, MAX_PATH) > 0)
+        {
+            char sharedDir[MAX_PATH] = { 0 };
+            sprintf_s(sharedDir, "%s\\GTA5_PersonalVehicle", pubDir);
+            AddCandidateSaveDir(sharedDir);
+            if (g_cfgPath[0] == '\0')
+                sprintf_s(g_cfgPath, "%s\\PersonalVehicle.ini", sharedDir);
+        }
+        else
+        {
+            AddCandidateSaveDir("C:\\GTA5_PersonalVehicle");
+            if (g_cfgPath[0] == '\0')
+                strcpy_s(g_cfgPath, MAX_PATH, "C:\\GTA5_PersonalVehicle\\PersonalVehicle.ini");
+        }
+    }
+}
+
+static bool WritePayloadToFile(const char* path, const SaveFilePayload* payload)
+{
+    char tmpPath[MAX_PATH] = { 0 };
+    sprintf_s(tmpPath, "%s.tmp", path);
+
+    HANDLE hFile = CreateFileA(
+        tmpPath,
+        GENERIC_WRITE,
+        0,
+        NULL,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH,
+        NULL
+    );
+
+    if (hFile == INVALID_HANDLE_VALUE)
+    {
+        // Direct overwrite fallback
+        hFile = CreateFileA(
             path,
             GENERIC_WRITE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            0,
             NULL,
-            OPEN_ALWAYS,
-            FILE_ATTRIBUTE_NORMAL,
+            CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH,
             NULL
         );
         if (hFile == INVALID_HANDLE_VALUE)
             return false;
 
+        DWORD written = 0;
+        BOOL ok = WriteFile(hFile, payload, (DWORD)sizeof(SaveFilePayload), &written, NULL);
         FlushFileBuffers(hFile);
         CloseHandle(hFile);
-        return true;
+        return (ok && written == (DWORD)sizeof(SaveFilePayload));
     }
-    __except (EXCEPTION_EXECUTE_HANDLER)
+
+    DWORD written = 0;
+    BOOL ok = WriteFile(hFile, payload, (DWORD)sizeof(SaveFilePayload), &written, NULL);
+    FlushFileBuffers(hFile);
+    CloseHandle(hFile);
+
+    if (!ok || written != (DWORD)sizeof(SaveFilePayload))
     {
+        DeleteFileA(tmpPath);
         return false;
     }
+
+    if (!MoveFileExA(tmpPath, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+    {
+        CopyFileA(tmpPath, path, FALSE);
+        DeleteFileA(tmpPath);
+    }
+    return true;
 }
 
-void ResolveIniPath()
+static bool ReadPayloadFromFile(const char* path, SaveFilePayload* outPayload)
 {
-    if (g_iniPathReady && g_iniPath[0] != '\0')
-        return;
+    HANDLE hFile = CreateFileA(
+        path,
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        NULL,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        NULL
+    );
 
-    char candidate[MAX_PATH] = { 0 };
+    if (hFile == INVALID_HANDLE_VALUE)
+        return false;
 
-    // 1. Try directory containing PersonalVehicle.asi
-    if (g_hModule != NULL)
+    DWORD bytesRead = 0;
+    BOOL ok = ReadFile(hFile, outPayload, (DWORD)sizeof(SaveFilePayload), &bytesRead, NULL);
+    CloseHandle(hFile);
+
+    if (!ok || bytesRead != (DWORD)sizeof(SaveFilePayload))
+        return false;
+
+    if (outPayload->magic != PV_MAGIC || outPayload->version != PV_VERSION)
+        return false;
+
+    if (outPayload->checksum != ComputeChecksum(outPayload->slots))
+        return false;
+
+    return true;
+}
+
+static bool SaveAllSlotsToDisk()
+{
+    InitStoragePaths();
+
+    SaveFilePayload payload;
+    memset(&payload, 0, sizeof(payload));
+    payload.magic = PV_MAGIC;
+    payload.version = PV_VERSION;
+    memcpy(payload.slots, g_slots, sizeof(g_slots));
+    payload.checksum = ComputeChecksum(payload.slots);
+
+    bool anySaved = false;
+    for (int i = 0; i < g_numSavePaths; i++)
     {
-        DWORD len = GetModuleFileNameA(g_hModule, candidate, MAX_PATH - 16);
-        if (len > 0 && len < MAX_PATH - 16)
+        if (WritePayloadToFile(g_savePaths[i], &payload))
+            anySaved = true;
+    }
+    return anySaved;
+}
+
+static bool LoadAllSlotsFromDisk()
+{
+    InitStoragePaths();
+
+    for (int i = 0; i < g_numSavePaths; i++)
+    {
+        SaveFilePayload payload;
+        memset(&payload, 0, sizeof(payload));
+        if (ReadPayloadFromFile(g_savePaths[i], &payload))
         {
-            char* lastSlash = strrchr(candidate, '\\');
-            if (lastSlash)
+            memcpy(g_slots, payload.slots, sizeof(g_slots));
+            for (int s = 0; s < 3; s++)
             {
-                *(lastSlash + 1) = '\0';
-                strcat_s(candidate, MAX_PATH, "PersonalVehicle.ini");
-                if (TestFileWritable(candidate))
+                g_slots[s].plateText[15] = '\0';
+                if (g_slots[s].valid &&
+                    (g_slots[s].model == 0 ||
+                     !IsFiniteCoord(g_slots[s].x) ||
+                     !IsFiniteCoord(g_slots[s].y) ||
+                     !IsFiniteCoord(g_slots[s].z)))
                 {
-                    SafeCopyStr(g_iniPath, MAX_PATH, candidate);
-                    g_iniPathReady = true;
-                    return;
+                    g_slots[s].valid = 0;
                 }
             }
+            return true;
         }
     }
-
-    // 2. Try current working directory (GTA V root)
-    SafeCopyStr(candidate, MAX_PATH, ".\\PersonalVehicle.ini");
-    if (TestFileWritable(candidate))
-    {
-        SafeCopyStr(g_iniPath, MAX_PATH, candidate);
-        g_iniPathReady = true;
-        return;
-    }
-
-    // 3. Fallback to %APPDATA%\GTA5_PersonalVehicle.ini (never write-blocked)
-    char appData[MAX_PATH] = { 0 };
-    DWORD envLen = GetEnvironmentVariableA("APPDATA", appData, MAX_PATH - 32);
-    if (envLen > 0 && envLen < MAX_PATH - 32)
-    {
-        sprintf_s(candidate, MAX_PATH, "%s\\GTA5_PersonalVehicle.ini", appData);
-        if (TestFileWritable(candidate))
-        {
-            SafeCopyStr(g_iniPath, MAX_PATH, candidate);
-            g_iniPathReady = true;
-            return;
-        }
-    }
-
-    // 4. Last resort TEMP folder
-    char tempDir[MAX_PATH] = { 0 };
-    DWORD tmpLen = GetTempPathA(MAX_PATH - 32, tempDir);
-    if (tmpLen > 0 && tmpLen < MAX_PATH - 32)
-    {
-        sprintf_s(candidate, MAX_PATH, "%sGTA5_PersonalVehicle.ini", tempDir);
-        TestFileWritable(candidate);
-        SafeCopyStr(g_iniPath, MAX_PATH, candidate);
-        g_iniPathReady = true;
-    }
-}
-
-void FlushIniCache()
-{
-    if (g_iniPath[0] != '\0')
-    {
-        WritePrivateProfileStringA(NULL, NULL, NULL, g_iniPath);
-    }
-}
-
-void WriteIntIni(const char* sec, const char* key, int val)
-{
-    ResolveIniPath();
-    char buf[32];
-    sprintf_s(buf, sizeof(buf), "%d", val);
-    WritePrivateProfileStringA(sec, key, buf, g_iniPath);
-}
-
-void WriteUIntIni(const char* sec, const char* key, DWORD val)
-{
-    ResolveIniPath();
-    char buf[32];
-    sprintf_s(buf, sizeof(buf), "%u", (unsigned int)val);
-    WritePrivateProfileStringA(sec, key, buf, g_iniPath);
-}
-
-void WriteFloatIni(const char* sec, const char* key, float val)
-{
-    ResolveIniPath();
-    char buf[48];
-    sprintf_s(buf, sizeof(buf), "%.4f", val);
-    WritePrivateProfileStringA(sec, key, buf, g_iniPath);
-}
-
-int ReadIntIni(const char* sec, const char* key, int defVal)
-{
-    ResolveIniPath();
-    return (int)GetPrivateProfileIntA(sec, key, defVal, g_iniPath);
-}
-
-DWORD ReadUIntIni(const char* sec, const char* key, DWORD defVal)
-{
-    ResolveIniPath();
-    char buf[32], defBuf[32];
-    sprintf_s(defBuf, sizeof(defBuf), "%u", (unsigned int)defVal);
-    GetPrivateProfileStringA(sec, key, defBuf, buf, sizeof(buf), g_iniPath);
-    return (DWORD)strtoul(buf, NULL, 10);
-}
-
-float ReadFloatIni(const char* sec, const char* key, float defVal)
-{
-    ResolveIniPath();
-    char buf[48], defBuf[48];
-    sprintf_s(defBuf, sizeof(defBuf), "%.4f", defVal);
-    GetPrivateProfileStringA(sec, key, defBuf, buf, sizeof(buf), g_iniPath);
-    return (float)atof(buf);
+    return false;
 }
 
 // ----------------------------------------------------------------------------
-// Configuration & Slot Serialization
+// Simple Optional PersonalVehicle.ini Reader (Zero WritePrivateProfile Stutter)
 // ----------------------------------------------------------------------------
-
-void LoadOrCreateConfig()
+static void LoadOptionalConfigIni()
 {
-    ResolveIniPath();
-
-    // Virtual Key codes: 0x4C = 'L', 0x4E = 'N', 0x4B = 'K'
-    g_cfg.claimKey = ReadIntIni("Settings", "ClaimKey", 0x4C);
-    g_cfg.deliverKey = ReadIntIni("Settings", "DeliverKey", 0x4E);
-    g_cfg.lockKey = ReadIntIni("Settings", "LockKey", 0x4B);
-    g_cfg.enableBlip = (ReadIntIni("Settings", "EnableBlip", 1) != 0);
-    g_cfg.enableInsuranceFee = (ReadIntIni("Settings", "EnableInsuranceFee", 1) != 0);
-    g_cfg.insuranceCost = ReadIntIni("Settings", "InsuranceCost", 500);
-    g_cfg.autoSaveOnExit = (ReadIntIni("Settings", "AutoSaveOnExit", 0) != 0);
-    g_cfg.lockDoorsOnClaim = (ReadIntIni("Settings", "LockDoorsOnClaim", 0) != 0);
-
-    if (g_cfg.claimKey <= 0 || g_cfg.claimKey > 254) g_cfg.claimKey = 0x4C;
-    if (g_cfg.deliverKey <= 0 || g_cfg.deliverKey > 254) g_cfg.deliverKey = 0x4E;
-    if (g_cfg.lockKey <= 0 || g_cfg.lockKey > 254) g_cfg.lockKey = 0x4B;
-    if (g_cfg.insuranceCost < 0) g_cfg.insuranceCost = 0;
-
-    // Write back defaults so user always sees a clean editable .ini file
-    WriteIntIni("Settings", "ClaimKey", g_cfg.claimKey);
-    WriteIntIni("Settings", "DeliverKey", g_cfg.deliverKey);
-    WriteIntIni("Settings", "LockKey", g_cfg.lockKey);
-    WriteIntIni("Settings", "EnableBlip", g_cfg.enableBlip ? 1 : 0);
-    WriteIntIni("Settings", "EnableInsuranceFee", g_cfg.enableInsuranceFee ? 1 : 0);
-    WriteIntIni("Settings", "InsuranceCost", g_cfg.insuranceCost);
-    WriteIntIni("Settings", "AutoSaveOnExit", g_cfg.autoSaveOnExit ? 1 : 0);
-    WriteIntIni("Settings", "LockDoorsOnClaim", g_cfg.lockDoorsOnClaim ? 1 : 0);
-    FlushIniCache();
-}
-
-const char* GetSlotSection(int slot)
-{
-    if (slot == 0) return "Michael";
-    if (slot == 1) return "Franklin";
-    return "Trevor";
-}
-
-void SaveSlotToIni(int slot)
-{
-    if (slot < 0 || slot > 2)
+    InitStoragePaths();
+    if (g_cfgPath[0] == '\0')
         return;
 
-    ResolveIniPath();
-    const char* sec = GetSlotSection(slot);
-    SavedVehicleData& d = g_slots[slot];
-
-    WriteIntIni(sec, "Valid", d.valid ? 1 : 0);
-    if (!d.valid)
+    HANDLE hCheck = CreateFileA(g_cfgPath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hCheck == INVALID_HANDLE_VALUE)
     {
-        FlushIniCache();
+        const char* defaultIni =
+            "[Settings]\r\n"
+            "; Virtual-Key Codes: L = 76 (0x4C), N = 78 (0x4E), K = 75 (0x4B)\r\n"
+            "ClaimKey=76\r\n"
+            "DeliverKey=78\r\n"
+            "LockKey=75\r\n"
+            "EnableBlip=1\r\n"
+            "EnableInsuranceFee=1\r\n"
+            "InsuranceCost=500\r\n"
+            "; AutoSaveOnExit: 0 = Always respawn at saved L Home Spot, 1 = Update spot when exiting car\r\n"
+            "AutoSaveOnExit=0\r\n";
+
+        HANDLE hNew = CreateFileA(g_cfgPath, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hNew != INVALID_HANDLE_VALUE)
+        {
+            DWORD w = 0;
+            WriteFile(hNew, defaultIni, (DWORD)strlen(defaultIni), &w, NULL);
+            CloseHandle(hNew);
+        }
         return;
     }
+    CloseHandle(hCheck);
 
-    WriteUIntIni(sec, "Model", d.model);
-    WriteFloatIni(sec, "X", d.x);
-    WriteFloatIni(sec, "Y", d.y);
-    WriteFloatIni(sec, "Z", d.z);
-    WriteFloatIni(sec, "Heading", d.heading);
-
-    WriteIntIni(sec, "PrimaryColor", d.primaryColor);
-    WriteIntIni(sec, "SecondaryColor", d.secondaryColor);
-    WriteIntIni(sec, "PearlColor", d.pearlColor);
-    WriteIntIni(sec, "WheelColor", d.wheelColor);
-    WriteIntIni(sec, "Mod1A", d.mod1a);
-    WriteIntIni(sec, "Mod1B", d.mod1b);
-    WriteIntIni(sec, "Mod1C", d.mod1c);
-    WriteIntIni(sec, "Mod2A", d.mod2a);
-    WriteIntIni(sec, "Mod2B", d.mod2b);
-
-    WriteIntIni(sec, "HasCustomPrimary", d.hasCustomPrimary ? 1 : 0);
-    WriteIntIni(sec, "CustomPrimR", d.customPrimR);
-    WriteIntIni(sec, "CustomPrimG", d.customPrimG);
-    WriteIntIni(sec, "CustomPrimB", d.customPrimB);
-
-    WriteIntIni(sec, "HasCustomSecondary", d.hasCustomSecondary ? 1 : 0);
-    WriteIntIni(sec, "CustomSecR", d.customSecR);
-    WriteIntIni(sec, "CustomSecG", d.customSecG);
-    WriteIntIni(sec, "CustomSecB", d.customSecB);
-
-    WriteIntIni(sec, "WheelType", d.wheelType);
-    WriteIntIni(sec, "WindowTint", d.windowTint);
-    WriteIntIni(sec, "PlateIndex", d.plateIndex);
-    WritePrivateProfileStringA(sec, "PlateText", d.plateText, g_iniPath);
-    WriteIntIni(sec, "Livery", d.livery);
-    WriteIntIni(sec, "RoofState", d.roofState);
-
-    WriteIntIni(sec, "BulletproofTires", d.bulletproofTires ? 1 : 0);
-    WriteIntIni(sec, "CustomTires", d.customTires ? 1 : 0);
-    WriteIntIni(sec, "CustomRearTires", d.customRearTires ? 1 : 0);
-    WriteIntIni(sec, "Turbo", d.turbo ? 1 : 0);
-    WriteIntIni(sec, "Xenon", d.xenon ? 1 : 0);
-    WriteIntIni(sec, "TireSmokeToggle", d.tireSmokeToggle ? 1 : 0);
-    WriteIntIni(sec, "SmokeR", d.smokeR);
-    WriteIntIni(sec, "SmokeG", d.smokeG);
-    WriteIntIni(sec, "SmokeB", d.smokeB);
-
-    for (int i = 0; i < 4; i++)
-    {
-        char key[16];
-        sprintf_s(key, sizeof(key), "Neon%d", i);
-        WriteIntIni(sec, key, d.neonEnabled[i] ? 1 : 0);
-    }
-    WriteIntIni(sec, "NeonR", d.neonR);
-    WriteIntIni(sec, "NeonG", d.neonG);
-    WriteIntIni(sec, "NeonB", d.neonB);
-
-    WriteIntIni(sec, "DoorsLocked", d.doorsLocked ? 1 : 0);
-
-    for (int i = 0; i < 50; i++)
-    {
-        char key[16];
-        sprintf_s(key, sizeof(key), "Mod%d", i);
-        WriteIntIni(sec, key, d.mods[i]);
-    }
-
-    for (int i = 1; i <= 14; i++)
-    {
-        char key[16];
-        sprintf_s(key, sizeof(key), "Extra%d", i);
-        WriteIntIni(sec, key, d.extras[i]);
-    }
-
-    FlushIniCache();
-}
-
-void LoadAllSlotsFromIni()
-{
-    ResolveIniPath();
-    for (int s = 0; s < 3; s++)
-    {
-        const char* sec = GetSlotSection(s);
-        SavedVehicleData& d = g_slots[s];
-        memset(&d, 0, sizeof(SavedVehicleData));
-
-        d.valid = (ReadIntIni(sec, "Valid", 0) != 0);
-        if (!d.valid)
-            continue;
-
-        d.model = ReadUIntIni(sec, "Model", 0);
-        if (d.model == 0)
-        {
-            d.valid = false;
-            continue;
-        }
-
-        d.x = ReadFloatIni(sec, "X", 0.0f);
-        d.y = ReadFloatIni(sec, "Y", 0.0f);
-        d.z = ReadFloatIni(sec, "Z", 0.0f);
-        d.heading = ReadFloatIni(sec, "Heading", 0.0f);
-
-        // Sanity-check coordinates so corrupted INI never spawns at origin void
-        if (d.x == 0.0f && d.y == 0.0f && d.z == 0.0f)
-        {
-            d.valid = false;
-            continue;
-        }
-
-        d.primaryColor = ReadIntIni(sec, "PrimaryColor", 0);
-        d.secondaryColor = ReadIntIni(sec, "SecondaryColor", 0);
-        d.pearlColor = ReadIntIni(sec, "PearlColor", 0);
-        d.wheelColor = ReadIntIni(sec, "WheelColor", 0);
-        d.mod1a = ReadIntIni(sec, "Mod1A", -1);
-        d.mod1b = ReadIntIni(sec, "Mod1B", 0);
-        d.mod1c = ReadIntIni(sec, "Mod1C", 0);
-        d.mod2a = ReadIntIni(sec, "Mod2A", -1);
-        d.mod2b = ReadIntIni(sec, "Mod2B", 0);
-
-        d.hasCustomPrimary = (ReadIntIni(sec, "HasCustomPrimary", 0) != 0);
-        d.customPrimR = ReadIntIni(sec, "CustomPrimR", 0);
-        d.customPrimG = ReadIntIni(sec, "CustomPrimG", 0);
-        d.customPrimB = ReadIntIni(sec, "CustomPrimB", 0);
-
-        d.hasCustomSecondary = (ReadIntIni(sec, "HasCustomSecondary", 0) != 0);
-        d.customSecR = ReadIntIni(sec, "CustomSecR", 0);
-        d.customSecG = ReadIntIni(sec, "CustomSecG", 0);
-        d.customSecB = ReadIntIni(sec, "CustomSecB", 0);
-
-        d.wheelType = ReadIntIni(sec, "WheelType", 0);
-        d.windowTint = ReadIntIni(sec, "WindowTint", -1);
-        d.plateIndex = ReadIntIni(sec, "PlateIndex", 0);
-
-        char rawPlate[32] = { 0 };
-        GetPrivateProfileStringA(sec, "PlateText", "PERSONAL", rawPlate, sizeof(rawPlate), g_iniPath);
-        SanitizePlateText(rawPlate, d.plateText, sizeof(d.plateText));
-
-        d.livery = ReadIntIni(sec, "Livery", -1);
-        d.roofState = ReadIntIni(sec, "RoofState", -1);
-
-        d.bulletproofTires = (ReadIntIni(sec, "BulletproofTires", 0) != 0);
-        d.customTires = (ReadIntIni(sec, "CustomTires", 0) != 0);
-        d.customRearTires = (ReadIntIni(sec, "CustomRearTires", 0) != 0);
-        d.turbo = (ReadIntIni(sec, "Turbo", 0) != 0);
-        d.xenon = (ReadIntIni(sec, "Xenon", 0) != 0);
-        d.tireSmokeToggle = (ReadIntIni(sec, "TireSmokeToggle", 0) != 0);
-        d.smokeR = ReadIntIni(sec, "SmokeR", 255);
-        d.smokeG = ReadIntIni(sec, "SmokeG", 255);
-        d.smokeB = ReadIntIni(sec, "SmokeB", 255);
-
-        for (int i = 0; i < 4; i++)
-        {
-            char key[16];
-            sprintf_s(key, sizeof(key), "Neon%d", i);
-            d.neonEnabled[i] = (ReadIntIni(sec, key, 0) != 0);
-        }
-        d.neonR = ReadIntIni(sec, "NeonR", 255);
-        d.neonG = ReadIntIni(sec, "NeonG", 255);
-        d.neonB = ReadIntIni(sec, "NeonB", 255);
-
-        d.doorsLocked = (ReadIntIni(sec, "DoorsLocked", 0) != 0);
-
-        for (int i = 0; i < 50; i++)
-        {
-            char key[16];
-            sprintf_s(key, sizeof(key), "Mod%d", i);
-            d.mods[i] = ReadIntIni(sec, key, -1);
-        }
-
-        for (int i = 1; i <= 14; i++)
-        {
-            char key[16];
-            sprintf_s(key, sizeof(key), "Extra%d", i);
-            d.extras[i] = ReadIntIni(sec, key, -1);
-        }
-    }
+    g_cfg.claimKey = (int)GetPrivateProfileIntA("Settings", "ClaimKey", 0x4C, g_cfgPath);
+    g_cfg.deliverKey = (int)GetPrivateProfileIntA("Settings", "DeliverKey", 0x4E, g_cfgPath);
+    g_cfg.lockKey = (int)GetPrivateProfileIntA("Settings", "LockKey", 0x4B, g_cfgPath);
+    g_cfg.enableBlip = (int)GetPrivateProfileIntA("Settings", "EnableBlip", 1, g_cfgPath);
+    g_cfg.enableInsuranceFee = (int)GetPrivateProfileIntA("Settings", "EnableInsuranceFee", 1, g_cfgPath);
+    g_cfg.insuranceCost = (int)GetPrivateProfileIntA("Settings", "InsuranceCost", 500, g_cfgPath);
+    g_cfg.autoSaveOnExit = (int)GetPrivateProfileIntA("Settings", "AutoSaveOnExit", 0, g_cfgPath);
 }
 
 // ----------------------------------------------------------------------------
-// Game Helpers (100% Base-Game Native Safe)
+// Crash-Guarded GTA V Native Helpers (SEH Protects Against Version Mismatches)
 // ----------------------------------------------------------------------------
-
-void ShowNotification(const char* text)
+static void ShowNotification(const char* msg)
 {
-    if (!text)
-        return;
-    UI::_SET_NOTIFICATION_TEXT_ENTRY((char*)"STRING");
-    UI::_ADD_TEXT_COMPONENT_STRING((char*)text);
-    UI::_DRAW_NOTIFICATION(false, false);
+    if (!msg) return;
+    __try
+    {
+        UI::_SET_NOTIFICATION_TEXT_ENTRY((char*)"STRING");
+        UI::_ADD_TEXT_COMPONENT_STRING((char*)msg);
+        UI::_DRAW_NOTIFICATION(FALSE, FALSE);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
 
-int GetCurrentProtagonistSlot()
+static void SafePlaySound(const char* soundName, const char* soundSet)
 {
-    Ped ped = PLAYER::PLAYER_PED_ID();
-    if (!ENTITY::DOES_ENTITY_EXIST(ped))
-        return -1;
-
-    Hash model = ENTITY::GET_ENTITY_MODEL(ped);
-    if (model == GAMEPLAY::GET_HASH_KEY((char*)"player_zero"))
-        return 0; // Michael
-    if (model == GAMEPLAY::GET_HASH_KEY((char*)"player_one"))
-        return 1; // Franklin
-    if (model == GAMEPLAY::GET_HASH_KEY((char*)"player_two"))
-        return 2; // Trevor
-    return 0;
+    __try
+    {
+        AUDIO::PLAY_SOUND_FRONTEND(-1, (char*)soundName, (char*)soundSet, TRUE);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
 
-int GetProtagonistBlipColor(int slot)
+static bool SafeIsMissionOrCutsceneActive()
+{
+    __try
+    {
+        if (GAMEPLAY::GET_MISSION_FLAG())
+            return true;
+        if (CUTSCENE::IS_CUTSCENE_PLAYING())
+            return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return false;
+}
+
+static int GetCurrentProtagonistSlot()
+{
+    __try
+    {
+        Ped ped = PLAYER::PLAYER_PED_ID();
+        if (ped == 0 || !ENTITY::DOES_ENTITY_EXIST(ped))
+            return -1;
+
+        Hash model = ENTITY::GET_ENTITY_MODEL(ped);
+        if (model == 0xD7114C9)  return 0; // player_zero (Michael)
+        if (model == 0x9B22DBAF) return 1; // player_one  (Franklin)
+        if (model == 0x9B810FA2) return 2; // player_two  (Trevor)
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return -1; // Wait until real protagonist ped is loaded!
+}
+
+static int GetProtagonistBlipColor(int slot)
 {
     if (slot == 0) return 42; // Michael Blue
     if (slot == 1) return 43; // Franklin Green
@@ -569,785 +486,977 @@ int GetProtagonistBlipColor(int slot)
     return 3;
 }
 
-bool IsMissionOrCutsceneActive()
-{
-    DWORD now = GetTickCount();
-    if (now - g_lastMissionCheckTick < 250)
-        return g_cachedMissionOrCutscene;
-
-    g_lastMissionCheckTick = now;
-    bool inMission = (GAMEPLAY::GET_MISSION_FLAG() != 0);
-    bool inCutscene = (CUTSCENE::IS_CUTSCENE_PLAYING() != 0);
-    g_cachedMissionOrCutscene = (inMission || inCutscene);
-    return g_cachedMissionOrCutscene;
-}
-
-bool IsVehicleDestroyedOrDrowned(Vehicle veh)
-{
-    if (veh == 0 || !ENTITY::DOES_ENTITY_EXIST(veh))
-        return true;
-    if (ENTITY::IS_ENTITY_DEAD(veh))
-        return true;
-    if (VEHICLE::GET_VEHICLE_ENGINE_HEALTH(veh) <= -3999.0f)
-        return true;
-    if (ENTITY::IS_ENTITY_IN_WATER(veh) && !VEHICLE::IS_VEHICLE_DRIVEABLE(veh, false))
-        return true;
-    return false;
-}
-
 // ----------------------------------------------------------------------------
-// Customization Capture & Restore (Safe Base-Game Natives Only)
+// Blip Management (Entity Blip When Streamed In, Coordinate Blip When Far Away)
 // ----------------------------------------------------------------------------
-
-void CaptureVehicleCustomization(Vehicle veh, SavedVehicleData& d, bool updateCoords)
+static void RemoveEntityBlip()
 {
-    if (veh == 0 || !ENTITY::DOES_ENTITY_EXIST(veh))
-        return;
-
-    d.valid = true;
-    d.model = ENTITY::GET_ENTITY_MODEL(veh);
-
-    if (updateCoords)
+    __try
     {
-        Vector3 pos = ENTITY::GET_ENTITY_COORDS(veh, true);
-        d.x = pos.x;
-        d.y = pos.y;
-        d.z = pos.z;
-        d.heading = ENTITY::GET_ENTITY_HEADING(veh);
+        if (g_entityBlip != 0 && UI::DOES_BLIP_EXIST(g_entityBlip))
+            UI::REMOVE_BLIP(&g_entityBlip);
     }
-
-    VEHICLE::GET_VEHICLE_COLOURS(veh, &d.primaryColor, &d.secondaryColor);
-    VEHICLE::GET_VEHICLE_EXTRA_COLOURS(veh, &d.pearlColor, &d.wheelColor);
-    VEHICLE::GET_VEHICLE_MOD_COLOR_1(veh, &d.mod1a, &d.mod1b, &d.mod1c);
-    VEHICLE::GET_VEHICLE_MOD_COLOR_2(veh, &d.mod2a, &d.mod2b);
-
-    d.hasCustomPrimary = (VEHICLE::GET_IS_VEHICLE_PRIMARY_COLOUR_CUSTOM(veh) != 0);
-    if (d.hasCustomPrimary)
-        VEHICLE::GET_VEHICLE_CUSTOM_PRIMARY_COLOUR(veh, &d.customPrimR, &d.customPrimG, &d.customPrimB);
-
-    d.hasCustomSecondary = (VEHICLE::GET_IS_VEHICLE_SECONDARY_COLOUR_CUSTOM(veh) != 0);
-    if (d.hasCustomSecondary)
-        VEHICLE::GET_VEHICLE_CUSTOM_SECONDARY_COLOUR(veh, &d.customSecR, &d.customSecG, &d.customSecB);
-
-    d.wheelType = VEHICLE::GET_VEHICLE_WHEEL_TYPE(veh);
-    d.windowTint = VEHICLE::GET_VEHICLE_WINDOW_TINT(veh);
-    d.plateIndex = VEHICLE::GET_VEHICLE_NUMBER_PLATE_TEXT_INDEX(veh);
-
-    char* rawPlate = VEHICLE::GET_VEHICLE_NUMBER_PLATE_TEXT(veh);
-    SanitizePlateText(rawPlate, d.plateText, sizeof(d.plateText));
-
-    d.livery = VEHICLE::GET_VEHICLE_LIVERY(veh);
-
-    if (VEHICLE::IS_VEHICLE_A_CONVERTIBLE(veh, false))
-        d.roofState = VEHICLE::GET_CONVERTIBLE_ROOF_STATE(veh);
-    else
-        d.roofState = -1;
-
-    d.bulletproofTires = (VEHICLE::GET_VEHICLE_TYRES_CAN_BURST(veh) == 0);
-    d.customTires = (VEHICLE::GET_VEHICLE_MOD_VARIATION(veh, 23) != 0);
-    d.customRearTires = (VEHICLE::GET_VEHICLE_MOD_VARIATION(veh, 24) != 0);
-
-    d.turbo = (VEHICLE::IS_TOGGLE_MOD_ON(veh, 18) != 0);
-    d.tireSmokeToggle = (VEHICLE::IS_TOGGLE_MOD_ON(veh, 20) != 0);
-    d.xenon = (VEHICLE::IS_TOGGLE_MOD_ON(veh, 22) != 0);
-    VEHICLE::GET_VEHICLE_TYRE_SMOKE_COLOR(veh, &d.smokeR, &d.smokeG, &d.smokeB);
-
-    // Neon state via standard base-game natives (available since PC launch)
-    for (int i = 0; i < 4; i++)
-        d.neonEnabled[i] = (VEHICLE::_IS_VEHICLE_NEON_LIGHT_ENABLED(veh, i) != 0);
-    VEHICLE::_GET_VEHICLE_NEON_LIGHTS_COLOUR(veh, &d.neonR, &d.neonG, &d.neonB);
-
-    for (int i = 0; i < 50; i++)
-        d.mods[i] = VEHICLE::GET_VEHICLE_MOD(veh, i);
-
-    for (int i = 1; i <= 14; i++)
-    {
-        if (VEHICLE::DOES_EXTRA_EXIST(veh, i))
-            d.extras[i] = VEHICLE::IS_VEHICLE_EXTRA_TURNED_ON(veh, i) ? 1 : 0;
-        else
-            d.extras[i] = -1;
-    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
+    g_entityBlip = 0;
 }
 
-void ApplyPersonalVehicleFlags(Vehicle veh, bool locked)
+static void RemoveCoordBlip()
 {
-    if (veh == 0 || !ENTITY::DOES_ENTITY_EXIST(veh))
-        return;
-
-    ENTITY::SET_ENTITY_AS_MISSION_ENTITY(veh, true, true);
-    VEHICLE::SET_VEHICLE_HAS_BEEN_OWNED_BY_PLAYER(veh, true);
-    VEHICLE::SET_VEHICLE_NEEDS_TO_BE_HOTWIRED(veh, false);
-    VEHICLE::SET_VEHICLE_ALARM(veh, false);
-    // Lock state 2 = locked from outside; state 1 = unlocked
-    VEHICLE::SET_VEHICLE_DOORS_LOCKED(veh, locked ? 2 : 1);
+    __try
+    {
+        if (g_coordBlip != 0 && UI::DOES_BLIP_EXIST(g_coordBlip))
+            UI::REMOVE_BLIP(&g_coordBlip);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
+    g_coordBlip = 0;
 }
 
-void ApplyVehicleCustomization(Vehicle veh, const SavedVehicleData& d)
+static void RemoveAllBlips()
 {
-    if (veh == 0 || !ENTITY::DOES_ENTITY_EXIST(veh))
-        return;
+    RemoveEntityBlip();
+    RemoveCoordBlip();
+}
 
-    VEHICLE::SET_VEHICLE_MOD_KIT(veh, 0);
-
-    for (int i = 1; i <= 14; i++)
+static int GetBlipSpriteForModel(DWORD model)
+{
+    __try
     {
-        if (d.extras[i] != -1 && VEHICLE::DOES_EXTRA_EXIST(veh, i))
-        {
-            VEHICLE::SET_VEHICLE_EXTRA(veh, i, d.extras[i] == 1 ? 0 : 1);
-        }
+        if (VEHICLE::IS_THIS_MODEL_A_BIKE(model) || VEHICLE::IS_THIS_MODEL_A_BICYCLE(model))
+            return 226;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return 225;
+}
+
+static void UpdateBlips(Ped playerPed, int slot)
+{
+    if (!g_cfg.enableBlip || slot < 0 || slot > 2 || !g_slots[slot].valid || g_isDestroyedState)
+    {
+        RemoveAllBlips();
+        return;
     }
 
-    if (d.wheelType >= 0 && d.wheelType <= 15)
-        VEHICLE::SET_VEHICLE_WHEEL_TYPE(veh, d.wheelType);
+    SavedVehicleData& d = g_slots[slot];
 
-    for (int i = 0; i < 50; i++)
+    __try
     {
-        if (i == 18 || i == 20 || i == 22)
-            continue;
-
-        if (d.mods[i] >= 0)
+        if (g_activeVeh != 0 && ENTITY::DOES_ENTITY_EXIST(g_activeVeh))
         {
-            int maxMods = VEHICLE::GET_NUM_VEHICLE_MODS(veh, i);
-            if (maxMods > 0 && d.mods[i] < maxMods)
+            RemoveCoordBlip();
+
+            // Hide blip while sitting inside Personal Vehicle (Native Story Mode behavior)
+            if (PED::IS_PED_IN_VEHICLE(playerPed, g_activeVeh, FALSE))
             {
-                BOOL var = FALSE;
-                if (i == 23) var = d.customTires ? TRUE : FALSE;
-                if (i == 24) var = d.customRearTires ? TRUE : FALSE;
-                VEHICLE::SET_VEHICLE_MOD(veh, i, d.mods[i], var);
+                RemoveEntityBlip();
+                return;
+            }
+
+            if (g_entityBlip == 0 || !UI::DOES_BLIP_EXIST(g_entityBlip))
+            {
+                g_entityBlip = UI::ADD_BLIP_FOR_ENTITY(g_activeVeh);
+                if (g_entityBlip != 0)
+                {
+                    UI::SET_BLIP_SPRITE(g_entityBlip, GetBlipSpriteForModel(d.model));
+                    UI::SET_BLIP_COLOUR(g_entityBlip, GetProtagonistBlipColor(slot));
+                    UI::SET_BLIP_AS_SHORT_RANGE(g_entityBlip, FALSE);
+                }
+            }
+        }
+        else
+        {
+            RemoveEntityBlip();
+
+            if (g_coordBlip == 0 || !UI::DOES_BLIP_EXIST(g_coordBlip))
+            {
+                g_coordBlip = UI::ADD_BLIP_FOR_COORD(d.x, d.y, d.z);
+                if (g_coordBlip != 0)
+                {
+                    UI::SET_BLIP_SPRITE(g_coordBlip, GetBlipSpriteForModel(d.model));
+                    UI::SET_BLIP_COLOUR(g_coordBlip, GetProtagonistBlipColor(slot));
+                    UI::SET_BLIP_AS_SHORT_RANGE(g_coordBlip, FALSE);
+                }
+            }
+            else
+            {
+                UI::SET_BLIP_COORDS(g_coordBlip, d.x, d.y, d.z);
             }
         }
     }
-
-    VEHICLE::TOGGLE_VEHICLE_MOD(veh, 18, d.turbo);
-    VEHICLE::TOGGLE_VEHICLE_MOD(veh, 20, d.tireSmokeToggle);
-    VEHICLE::TOGGLE_VEHICLE_MOD(veh, 22, d.xenon);
-
-    if (d.mod1a >= 0)
-        VEHICLE::SET_VEHICLE_MOD_COLOR_1(veh, d.mod1a, d.mod1b, d.mod1c);
-    if (d.mod2a >= 0)
-        VEHICLE::SET_VEHICLE_MOD_COLOR_2(veh, d.mod2a, d.mod2b);
-
-    VEHICLE::SET_VEHICLE_COLOURS(veh, d.primaryColor, d.secondaryColor);
-    VEHICLE::SET_VEHICLE_EXTRA_COLOURS(veh, d.pearlColor, d.wheelColor);
-
-    if (d.hasCustomPrimary)
-        VEHICLE::SET_VEHICLE_CUSTOM_PRIMARY_COLOUR(veh, d.customPrimR, d.customPrimG, d.customPrimB);
-    else
-        VEHICLE::CLEAR_VEHICLE_CUSTOM_PRIMARY_COLOUR(veh);
-
-    if (d.hasCustomSecondary)
-        VEHICLE::SET_VEHICLE_CUSTOM_SECONDARY_COLOUR(veh, d.customSecR, d.customSecG, d.customSecB);
-    else
-        VEHICLE::CLEAR_VEHICLE_CUSTOM_SECONDARY_COLOUR(veh);
-
-    if (d.windowTint >= 0 && d.windowTint <= 6)
-        VEHICLE::SET_VEHICLE_WINDOW_TINT(veh, d.windowTint);
-
-    int plateCount = VEHICLE::GET_NUMBER_OF_VEHICLE_NUMBER_PLATES();
-    if (d.plateIndex >= 0 && (plateCount <= 0 || d.plateIndex < plateCount))
-        VEHICLE::SET_VEHICLE_NUMBER_PLATE_TEXT_INDEX(veh, d.plateIndex);
-
-    if (d.plateText[0] != '\0')
-        VEHICLE::SET_VEHICLE_NUMBER_PLATE_TEXT(veh, (char*)d.plateText);
-
-    if (d.livery >= 0)
-    {
-        int livCount = VEHICLE::GET_VEHICLE_LIVERY_COUNT(veh);
-        if (livCount > 0 && d.livery < livCount)
-            VEHICLE::SET_VEHICLE_LIVERY(veh, d.livery);
-    }
-
-    if (d.roofState >= 0 && VEHICLE::IS_VEHICLE_A_CONVERTIBLE(veh, false))
-    {
-        if (d.roofState == 0)
-            VEHICLE::RAISE_CONVERTIBLE_ROOF(veh, true);
-        else
-            VEHICLE::LOWER_CONVERTIBLE_ROOF(veh, true);
-    }
-
-    VEHICLE::SET_VEHICLE_TYRES_CAN_BURST(veh, !d.bulletproofTires);
-    VEHICLE::SET_VEHICLE_TYRE_SMOKE_COLOR(veh, d.smokeR, d.smokeG, d.smokeB);
-
-    for (int i = 0; i < 4; i++)
-        VEHICLE::_SET_VEHICLE_NEON_LIGHT_ENABLED(veh, i, d.neonEnabled[i]);
-    VEHICLE::_SET_VEHICLE_NEON_LIGHTS_COLOUR(veh, d.neonR, d.neonG, d.neonB);
-
-    VEHICLE::SET_VEHICLE_DIRT_LEVEL(veh, 0.0f);
-    VEHICLE::SET_VEHICLE_FIXED(veh);
-    ApplyPersonalVehicleFlags(veh, d.doorsLocked);
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
 
 // ----------------------------------------------------------------------------
-// Radar Blip Management (Entity Blip when Streamed In, Coord Blip when Far)
+// Complete Visual & Performance Capture / Restore (100% SEH Crash-Guarded)
 // ----------------------------------------------------------------------------
-
-void RemoveActiveBlip()
+static void ApplyPersonalVehicleFlags(Vehicle veh, int doorsLocked)
 {
-    if (g_activeBlip != 0 && UI::DOES_BLIP_EXIST(g_activeBlip))
+    __try
     {
-        UI::REMOVE_BLIP(&g_activeBlip);
-    }
-    g_activeBlip = 0;
-    g_blipIsEntity = false;
-}
-
-void UpdatePersonalBlip(Ped playerPed, int slot)
-{
-    if (!g_cfg.enableBlip || slot < 0 || slot > 2 || !g_slots[slot].valid)
-    {
-        RemoveActiveBlip();
-        return;
-    }
-
-    SavedVehicleData& d = g_slots[slot];
-    bool isBike = VEHICLE::IS_THIS_MODEL_A_BIKE(d.model) || VEHICLE::IS_THIS_MODEL_A_BICYCLE(d.model);
-    int sprite = isBike ? 226 : 225;
-    int color = GetProtagonistBlipColor(slot);
-
-    // Case 1: Physical vehicle exists in world
-    if (g_activeVeh != 0 && ENTITY::DOES_ENTITY_EXIST(g_activeVeh) && !IsVehicleDestroyedOrDrowned(g_activeVeh))
-    {
-        // Hide blip while player is seated inside their Personal Vehicle
-        if (PED::IS_PED_IN_VEHICLE(playerPed, g_activeVeh, false))
-        {
-            RemoveActiveBlip();
+        if (veh == 0 || !ENTITY::DOES_ENTITY_EXIST(veh))
             return;
-        }
 
-        if (g_activeBlip == 0 || !UI::DOES_BLIP_EXIST(g_activeBlip) || !g_blipIsEntity)
-        {
-            RemoveActiveBlip();
-            g_activeBlip = UI::ADD_BLIP_FOR_ENTITY(g_activeVeh);
-            g_blipIsEntity = true;
-            UI::SET_BLIP_SPRITE(g_activeBlip, sprite);
-            UI::SET_BLIP_COLOUR(g_activeBlip, color);
-            UI::SET_BLIP_AS_SHORT_RANGE(g_activeBlip, false);
-        }
-        return;
+        if (!ENTITY::IS_ENTITY_A_MISSION_ENTITY(veh))
+            ENTITY::SET_ENTITY_AS_MISSION_ENTITY(veh, TRUE, TRUE);
+
+        VEHICLE::SET_VEHICLE_HAS_BEEN_OWNED_BY_PLAYER(veh, TRUE);
+        VEHICLE::SET_VEHICLE_NEEDS_TO_BE_HOTWIRED(veh, FALSE);
+        VEHICLE::SET_VEHICLE_ALARM(veh, FALSE);
+
+        // Lock state 1 = unlocked, 2 = locked (only locked when player is outside)
+        VEHICLE::SET_VEHICLE_DOORS_LOCKED(veh, doorsLocked ? 2 : 1);
     }
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
 
-    // Case 2: Vehicle is >250m away (streamed out) - show coordinate blip at saved location
-    if (!IsVehicleDestroyedOrDrowned(g_activeVeh) || g_activeVeh == 0)
+static void CaptureVehicleData(Vehicle veh, SavedVehicleData& d, bool updateCoords)
+{
+    __try
     {
-        if (g_activeBlip == 0 || !UI::DOES_BLIP_EXIST(g_activeBlip) || g_blipIsEntity)
+        if (veh == 0 || !ENTITY::DOES_ENTITY_EXIST(veh))
+            return;
+
+        d.valid = 1;
+        d.model = ENTITY::GET_ENTITY_MODEL(veh);
+
+        if (updateCoords)
         {
-            RemoveActiveBlip();
-            g_activeBlip = UI::ADD_BLIP_FOR_COORD(d.x, d.y, d.z);
-            g_blipIsEntity = false;
-            UI::SET_BLIP_SPRITE(g_activeBlip, sprite);
-            UI::SET_BLIP_COLOUR(g_activeBlip, color);
-            UI::SET_BLIP_AS_SHORT_RANGE(g_activeBlip, false);
+            Vector3 pos = ENTITY::GET_ENTITY_COORDS(veh, TRUE);
+            if (IsFiniteCoord(pos.x) && IsFiniteCoord(pos.y) && IsFiniteCoord(pos.z))
+            {
+                d.x = pos.x;
+                d.y = pos.y;
+                d.z = pos.z;
+                d.heading = ENTITY::GET_ENTITY_HEADING(veh);
+            }
         }
+
+        VEHICLE::GET_VEHICLE_COLOURS(veh, &d.primaryColor, &d.secondaryColor);
+        VEHICLE::GET_VEHICLE_EXTRA_COLOURS(veh, &d.pearlColor, &d.wheelColor);
+
+        d.mod1a = -1; d.mod1b = 0; d.mod1c = 0;
+        d.mod2a = -1; d.mod2b = 0;
+        __try
+        {
+            VEHICLE::GET_VEHICLE_MOD_COLOR_1(veh, &d.mod1a, &d.mod1b, &d.mod1c);
+            VEHICLE::GET_VEHICLE_MOD_COLOR_2(veh, &d.mod2a, &d.mod2b);
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {}
+
+        d.hasCustomPrimary = (VEHICLE::GET_IS_VEHICLE_PRIMARY_COLOUR_CUSTOM(veh) != 0) ? 1 : 0;
+        if (d.hasCustomPrimary)
+            VEHICLE::GET_VEHICLE_CUSTOM_PRIMARY_COLOUR(veh, &d.customPrimR, &d.customPrimG, &d.customPrimB);
+
+        d.hasCustomSecondary = (VEHICLE::GET_IS_VEHICLE_SECONDARY_COLOUR_CUSTOM(veh) != 0) ? 1 : 0;
+        if (d.hasCustomSecondary)
+            VEHICLE::GET_VEHICLE_CUSTOM_SECONDARY_COLOUR(veh, &d.customSecR, &d.customSecG, &d.customSecB);
+
+        d.wheelType = VEHICLE::GET_VEHICLE_WHEEL_TYPE(veh);
+        d.windowTint = VEHICLE::GET_VEHICLE_WINDOW_TINT(veh);
+        d.plateIndex = VEHICLE::GET_VEHICLE_NUMBER_PLATE_TEXT_INDEX(veh);
+
+        const char* rawPlate = NULL;
+        __try { rawPlate = VEHICLE::GET_VEHICLE_NUMBER_PLATE_TEXT(veh); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { rawPlate = NULL; }
+        SanitizePlate(rawPlate, d.plateText);
+
+        d.livery = -1;
+        __try { d.livery = VEHICLE::GET_VEHICLE_LIVERY(veh); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { d.livery = -1; }
+
+        d.bulletproofTires = (VEHICLE::GET_VEHICLE_TYRES_CAN_BURST(veh) == 0) ? 1 : 0;
+        d.customTires = (VEHICLE::GET_VEHICLE_MOD_VARIATION(veh, 23) != 0) ? 1 : 0;
+        d.customRearTires = (VEHICLE::GET_VEHICLE_MOD_VARIATION(veh, 24) != 0) ? 1 : 0;
+
+        d.turbo = (VEHICLE::IS_TOGGLE_MOD_ON(veh, 18) != 0) ? 1 : 0;
+        d.tireSmokeToggle = (VEHICLE::IS_TOGGLE_MOD_ON(veh, 20) != 0) ? 1 : 0;
+        d.xenon = (VEHICLE::IS_TOGGLE_MOD_ON(veh, 22) != 0) ? 1 : 0;
+        VEHICLE::GET_VEHICLE_TYRE_SMOKE_COLOR(veh, &d.smokeR, &d.smokeG, &d.smokeB);
+
+        for (int i = 0; i < 50; i++)
+            d.mods[i] = VEHICLE::GET_VEHICLE_MOD(veh, i);
+
+        for (int i = 1; i <= 14; i++)
+        {
+            if (VEHICLE::DOES_EXTRA_EXIST(veh, i))
+                d.extras[i] = VEHICLE::IS_VEHICLE_EXTRA_TURNED_ON(veh, i) ? 1 : 0;
+            else
+                d.extras[i] = -1;
+        }
+
+        d.convertibleState = -1;
+        __try
+        {
+            if (VEHICLE::IS_VEHICLE_A_CONVERTIBLE(veh, FALSE))
+                d.convertibleState = VEHICLE::GET_CONVERTIBLE_ROOF_STATE(veh);
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) { d.convertibleState = -1; }
     }
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+static void ApplyVehicleData(Vehicle veh, const SavedVehicleData& d)
+{
+    __try
+    {
+        if (veh == 0 || !ENTITY::DOES_ENTITY_EXIST(veh))
+            return;
+
+        VEHICLE::SET_VEHICLE_MOD_KIT(veh, 0);
+
+        // Extras first before body mods
+        for (int i = 1; i <= 14; i++)
+        {
+            if (d.extras[i] != -1 && VEHICLE::DOES_EXTRA_EXIST(veh, i))
+                VEHICLE::SET_VEHICLE_EXTRA(veh, i, (d.extras[i] == 1) ? 0 : 1);
+        }
+
+        // Wheel type MUST be applied before slots 23 & 24
+        if (d.wheelType >= 0 && d.wheelType <= 15)
+            VEHICLE::SET_VEHICLE_WHEEL_TYPE(veh, d.wheelType);
+
+        // Apply all 50 mod slots with strict bounds checking
+        for (int i = 0; i < 50; i++)
+        {
+            if (i == 18 || i == 20 || i == 22)
+                continue;
+
+            if (d.mods[i] >= 0)
+            {
+                int maxMods = VEHICLE::GET_NUM_VEHICLE_MODS(veh, i);
+                if (maxMods > 0 && d.mods[i] < maxMods)
+                {
+                    BOOL customVar = FALSE;
+                    if (i == 23) customVar = d.customTires ? TRUE : FALSE;
+                    if (i == 24) customVar = d.customRearTires ? TRUE : FALSE;
+                    VEHICLE::SET_VEHICLE_MOD(veh, i, d.mods[i], customVar);
+                }
+            }
+        }
+
+        VEHICLE::TOGGLE_VEHICLE_MOD(veh, 18, d.turbo ? TRUE : FALSE);
+        VEHICLE::TOGGLE_VEHICLE_MOD(veh, 20, d.tireSmokeToggle ? TRUE : FALSE);
+        VEHICLE::TOGGLE_VEHICLE_MOD(veh, 22, d.xenon ? TRUE : FALSE);
+
+        // Apply paint finishes & colors in exact order so custom RGB & pearlescent stick
+        __try
+        {
+            if (d.mod1a >= 0 && d.mod1a <= 6)
+                VEHICLE::SET_VEHICLE_MOD_COLOR_1(veh, d.mod1a, d.mod1b, d.mod1c);
+            if (d.mod2a >= 0 && d.mod2a <= 6)
+                VEHICLE::SET_VEHICLE_MOD_COLOR_2(veh, d.mod2a, d.mod2b);
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {}
+
+        VEHICLE::SET_VEHICLE_COLOURS(veh, d.primaryColor, d.secondaryColor);
+
+        if (d.hasCustomPrimary)
+            VEHICLE::SET_VEHICLE_CUSTOM_PRIMARY_COLOUR(veh, d.customPrimR, d.customPrimG, d.customPrimB);
+
+        if (d.hasCustomSecondary)
+            VEHICLE::SET_VEHICLE_CUSTOM_SECONDARY_COLOUR(veh, d.customSecR, d.customSecG, d.customSecB);
+
+        // Re-apply pearlescent & wheel color LAST because SET_VEHICLE_COLOURS/MOD_COLOR resets pearl!
+        VEHICLE::SET_VEHICLE_EXTRA_COLOURS(veh, d.pearlColor, d.wheelColor);
+
+        if (d.windowTint >= 0 && d.windowTint <= 6)
+            VEHICLE::SET_VEHICLE_WINDOW_TINT(veh, d.windowTint);
+
+        if (d.plateIndex >= 0 && d.plateIndex <= 5)
+            VEHICLE::SET_VEHICLE_NUMBER_PLATE_TEXT_INDEX(veh, d.plateIndex);
+
+        char cleanPlate[16];
+        SanitizePlate(d.plateText, cleanPlate);
+        VEHICLE::SET_VEHICLE_NUMBER_PLATE_TEXT(veh, cleanPlate);
+
+        __try
+        {
+            int livCount = VEHICLE::GET_VEHICLE_LIVERY_COUNT(veh);
+            if (livCount > 0 && d.livery >= 0 && d.livery < livCount)
+                VEHICLE::SET_VEHICLE_LIVERY(veh, d.livery);
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {}
+
+        VEHICLE::SET_VEHICLE_TYRES_CAN_BURST(veh, d.bulletproofTires ? FALSE : TRUE);
+        VEHICLE::SET_VEHICLE_TYRE_SMOKE_COLOR(veh, d.smokeR, d.smokeG, d.smokeB);
+
+        __try
+        {
+            if (d.convertibleState == 1 || d.convertibleState == 2)
+            {
+                if (VEHICLE::IS_VEHICLE_A_CONVERTIBLE(veh, FALSE))
+                    VEHICLE::LOWER_CONVERTIBLE_ROOF(veh, TRUE);
+            }
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {}
+
+        VEHICLE::SET_VEHICLE_DIRT_LEVEL(veh, 0.0f);
+        VEHICLE::SET_VEHICLE_FIXED(veh);
+        ApplyPersonalVehicleFlags(veh, d.doorsLocked);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
 
 // ----------------------------------------------------------------------------
-// Anti-Duplication & Safe Ground-Collision Spawning
+// Anti-Duplication, Safe Despawn, and Ground-Collision Verified Spawning
 // ----------------------------------------------------------------------------
-
-Vehicle FindExistingDuplicateAt(const SavedVehicleData& d, float checkX, float checkY, float checkZ)
+static void SafeDeleteActiveVehicle()
 {
-    Vehicle nearVeh = VEHICLE::GET_CLOSEST_VEHICLE(checkX, checkY, checkZ, 6.0f, d.model, 71);
-    if (nearVeh != 0 && ENTITY::DOES_ENTITY_EXIST(nearVeh) && !IsVehicleDestroyedOrDrowned(nearVeh))
+    RemoveEntityBlip();
+    __try
     {
-        char* rawPlate = VEHICLE::GET_VEHICLE_NUMBER_PLATE_TEXT(nearVeh);
-        char cleanPlate[16] = { 0 };
-        SanitizePlateText(rawPlate, cleanPlate, sizeof(cleanPlate));
-        if (_stricmp(cleanPlate, d.plateText) == 0)
+        if (g_activeVeh != 0 && ENTITY::DOES_ENTITY_EXIST(g_activeVeh))
         {
-            return nearVeh;
+            ENTITY::SET_ENTITY_AS_MISSION_ENTITY(g_activeVeh, TRUE, TRUE);
+            VEHICLE::DELETE_VEHICLE(&g_activeVeh);
         }
     }
-    return 0;
-}
-
-void DespawnActiveVehicleEntity()
-{
-    RemoveActiveBlip();
-    if (g_activeVeh != 0 && ENTITY::DOES_ENTITY_EXIST(g_activeVeh))
-    {
-        ENTITY::SET_ENTITY_AS_MISSION_ENTITY(g_activeVeh, true, true);
-        VEHICLE::DELETE_VEHICLE(&g_activeVeh);
-    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
     g_activeVeh = 0;
-    g_wasPlayerInActiveVeh = false;
+    g_wasInActiveVeh = false;
 }
 
-bool SpawnSavedVehicleAtCoords(int slot, float spawnX, float spawnY, float spawnZ, float spawnHeading, bool snapToGround)
+static Vehicle FindExistingMatchingVehicleNear(DWORD model, const char* expectedPlate, float x, float y, float z)
 {
-    if (slot < 0 || slot > 2)
+    Vehicle found = 0;
+    __try
+    {
+        Vehicle nearVeh = VEHICLE::GET_CLOSEST_VEHICLE(x, y, z, 6.0f, model, 71);
+        if (nearVeh != 0 && ENTITY::DOES_ENTITY_EXIST(nearVeh) && !ENTITY::IS_ENTITY_DEAD(nearVeh))
+        {
+            const char* p = VEHICLE::GET_VEHICLE_NUMBER_PLATE_TEXT(nearVeh);
+            char cleanP[16], cleanExp[16];
+            SanitizePlate(p, cleanP);
+            SanitizePlate(expectedPlate, cleanExp);
+            if (_stricmp(cleanP, cleanExp) == 0)
+                found = nearVeh;
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { found = 0; }
+    return found;
+}
+
+static bool RequestModelSafely(DWORD model)
+{
+    bool valid = false;
+    __try
+    {
+        valid = (STREAMING::IS_MODEL_IN_CDIMAGE(model) != 0 && STREAMING::IS_MODEL_A_VEHICLE(model) != 0);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { valid = false; }
+
+    if (!valid)
+        return false;
+
+    __try { STREAMING::REQUEST_MODEL(model); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+
+    DWORD start = GetTickCount();
+    while (true)
+    {
+        bool loaded = false;
+        __try { loaded = (STREAMING::HAS_MODEL_LOADED(model) != 0); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+
+        if (loaded)
+            return true;
+
+        if (GetTickCount() - start > 4500)
+            return false;
+
+        WAIT(0);
+    }
+}
+
+static bool SpawnSavedVehicleAt(int slot, float spawnX, float spawnY, float spawnZ, float spawnHeading, bool checkDuplicate)
+{
+    if (slot < 0 || slot > 2 || !g_slots[slot].valid)
         return false;
 
     SavedVehicleData& d = g_slots[slot];
-    if (!d.valid || d.model == 0)
+    if (d.model == 0 || !IsFiniteCoord(spawnX) || !IsFiniteCoord(spawnY) || !IsFiniteCoord(spawnZ))
         return false;
 
     // Anti-duplication check at target coordinates
-    if (g_activeVeh != 0 && ENTITY::DOES_ENTITY_EXIST(g_activeVeh) && !IsVehicleDestroyedOrDrowned(g_activeVeh))
-        return true;
-
-    Vehicle dup = FindExistingDuplicateAt(d, spawnX, spawnY, spawnZ);
-    if (dup != 0)
+    if (checkDuplicate)
     {
-        g_activeVeh = dup;
-        ApplyPersonalVehicleFlags(g_activeVeh, d.doorsLocked);
-        return true;
-    }
-
-    if (!STREAMING::IS_MODEL_IN_CDIMAGE(d.model) || !STREAMING::IS_MODEL_A_VEHICLE(d.model))
-        return false;
-
-    // Request collision at target coordinates before spawning so car never falls into void
-    STREAMING::REQUEST_COLLISION_AT_COORD(spawnX, spawnY, spawnZ);
-
-    STREAMING::REQUEST_MODEL(d.model);
-    DWORD startTick = GetTickCount();
-    while (!STREAMING::HAS_MODEL_LOADED(d.model))
-    {
-        WAIT(0);
-        if (GetTickCount() - startTick > 5000)
-            return false;
-    }
-
-    float finalZ = spawnZ;
-    if (snapToGround)
-    {
-        float groundZ = 0.0f;
-        if (GAMEPLAY::GET_GROUND_Z_FOR_3D_COORD(spawnX, spawnY, spawnZ + 2.5f, &groundZ, false))
+        Vehicle dup = FindExistingMatchingVehicleNear(d.model, d.plateText, spawnX, spawnY, spawnZ);
+        if (dup != 0)
         {
-            finalZ = groundZ;
+            g_activeVeh = dup;
+            ApplyVehicleData(g_activeVeh, d);
+            return true;
         }
     }
 
-    GAMEPLAY::CLEAR_AREA_OF_VEHICLES(spawnX, spawnY, finalZ, 3.5f, false, false, false, false, false);
+    if (!RequestModelSafely(d.model))
+        return false;
 
-    Vehicle veh = VEHICLE::CREATE_VEHICLE(d.model, spawnX, spawnY, finalZ, spawnHeading, false, true);
-    STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED(d.model);
+    // Request collision at target coordinates and wait briefly so roads/garages load
+    __try { STREAMING::REQUEST_COLLISION_AT_COORD(spawnX, spawnY, spawnZ); }
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
+
+    float finalZ = spawnZ;
+    for (int attempt = 0; attempt < 15; attempt++)
+    {
+        float groundZ = 0.0f;
+        BOOL foundGround = FALSE;
+        __try
+        {
+            foundGround = GAMEPLAY::GET_GROUND_Z_FOR_3D_COORD(spawnX, spawnY, spawnZ + 2.5f, &groundZ, FALSE);
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) { foundGround = FALSE; }
+
+        if (foundGround && fabs(groundZ - spawnZ) < 6.0f)
+        {
+            finalZ = groundZ + 0.15f;
+            break;
+        }
+        WAIT(0);
+    }
+
+    Vehicle veh = 0;
+    __try
+    {
+        GAMEPLAY::CLEAR_AREA_OF_VEHICLES(spawnX, spawnY, finalZ, 3.2f, FALSE, FALSE, FALSE, FALSE, FALSE);
+        veh = VEHICLE::CREATE_VEHICLE(d.model, spawnX, spawnY, finalZ, spawnHeading, TRUE, TRUE);
+        STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED(d.model);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { veh = 0; }
 
     if (veh == 0 || !ENTITY::DOES_ENTITY_EXIST(veh))
         return false;
 
-    ENTITY::SET_ENTITY_LOAD_COLLISION_FLAG(veh, true);
-    ENTITY::SET_ENTITY_COORDS_NO_OFFSET(veh, spawnX, spawnY, finalZ, false, false, true);
-    ENTITY::SET_ENTITY_HEADING(veh, spawnHeading);
-    VEHICLE::SET_VEHICLE_ON_GROUND_PROPERLY(veh);
+    __try
+    {
+        ENTITY::SET_ENTITY_COORDS_NO_OFFSET(veh, spawnX, spawnY, finalZ, FALSE, FALSE, TRUE);
+        ENTITY::SET_ENTITY_HEADING(veh, spawnHeading);
+        VEHICLE::SET_VEHICLE_ON_GROUND_PROPERLY(veh);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
 
-    ApplyVehicleCustomization(veh, d);
-
+    ApplyVehicleData(veh, d);
     g_activeVeh = veh;
-    g_wreckNotified = false;
+    g_isDestroyedState = false;
+    g_wreckTime = 0;
     return true;
 }
 
 // ----------------------------------------------------------------------------
-// Claim, Release, Door Lock (K), and Mechanic + Mors Mutual Delivery (N)
+// Visual Feedback, Claim/Release, Door Lock, & Mechanic / Mors Mutual Delivery
 // ----------------------------------------------------------------------------
-
-void FlashLightsAndChirp(Vehicle veh, bool chirp)
+static void FlashLightsAndChirp(Vehicle veh, bool chirpHorn)
 {
-    if (veh == 0 || !ENTITY::DOES_ENTITY_EXIST(veh))
-        return;
+    __try
+    {
+        if (veh == 0 || !ENTITY::DOES_ENTITY_EXIST(veh))
+            return;
+        VEHICLE::SET_VEHICLE_LIGHTS(veh, 2);
+        if (chirpHorn)
+            VEHICLE::START_VEHICLE_HORN(veh, 120, GAMEPLAY::GET_HASH_KEY((char*)"HELDDOWN"), FALSE);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
 
-    VEHICLE::SET_VEHICLE_LIGHTS(veh, 2);
-    if (chirp)
-        VEHICLE::START_VEHICLE_HORN(veh, 90, GAMEPLAY::GET_HASH_KEY((char*)"HELDDOWN"), false);
     WAIT(140);
-    if (ENTITY::DOES_ENTITY_EXIST(veh))
-        VEHICLE::SET_VEHICLE_LIGHTS(veh, 0);
+
+    __try
+    {
+        if (veh != 0 && ENTITY::DOES_ENTITY_EXIST(veh))
+            VEHICLE::SET_VEHICLE_LIGHTS(veh, 0);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
 
-void ClaimPersonalVehicle(int slot, Vehicle veh)
+static bool IsVehicleDestroyedOrSunk(Vehicle veh)
+{
+    __try
+    {
+        if (veh == 0 || !ENTITY::DOES_ENTITY_EXIST(veh))
+            return false;
+        if (ENTITY::IS_ENTITY_DEAD(veh))
+            return true;
+        if (VEHICLE::GET_VEHICLE_ENGINE_HEALTH(veh) <= -3990.0f)
+            return true;
+        if (ENTITY::IS_ENTITY_IN_WATER(veh) && !VEHICLE::IS_VEHICLE_DRIVEABLE(veh, FALSE))
+            return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return false;
+}
+
+static void ClaimVehicleForSlot(int slot, Vehicle veh)
 {
     if (slot < 0 || slot > 2 || veh == 0 || !ENTITY::DOES_ENTITY_EXIST(veh))
         return;
 
     if (g_activeVeh != 0 && g_activeVeh != veh)
     {
-        RemoveActiveBlip();
-        if (ENTITY::DOES_ENTITY_EXIST(g_activeVeh))
-            ENTITY::SET_ENTITY_AS_NO_LONGER_NEEDED(&g_activeVeh);
+        RemoveEntityBlip();
+        __try
+        {
+            if (ENTITY::DOES_ENTITY_EXIST(g_activeVeh))
+            {
+                VEHICLE::SET_VEHICLE_DOORS_LOCKED(g_activeVeh, 1);
+                ENTITY::SET_ENTITY_AS_NO_LONGER_NEEDED(&g_activeVeh);
+            }
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {}
     }
 
     g_activeVeh = veh;
-    g_wreckNotified = false;
+    g_isDestroyedState = false;
+    g_wreckTime = 0;
 
-    SavedVehicleData& d = g_slots[slot];
-    d.doorsLocked = g_cfg.lockDoorsOnClaim;
+    g_slots[slot].doorsLocked = 0;
+    ApplyPersonalVehicleFlags(g_activeVeh, 0);
+    CaptureVehicleData(g_activeVeh, g_slots[slot], true);
+    bool diskOk = SaveAllSlotsToDisk();
 
-    ApplyPersonalVehicleFlags(g_activeVeh, d.doorsLocked);
-    CaptureVehicleCustomization(g_activeVeh, d, true);
-    SaveSlotToIni(slot);
+    SafePlaySound("CONFIRM_BEEP", "HUD_MINI_GAME_SOUNDSET");
+    FlashLightsAndChirp(g_activeVeh, false);
 
-    AUDIO::PLAY_SOUND_FRONTEND(-1, (char*)"CONFIRM_BEEP", (char*)"HUD_MINI_GAME_SOUNDSET", true);
-    FlashLightsAndChirp(g_activeVeh, true);
-
-    char msg[128];
-    sprintf_s(msg, sizeof(msg), "~b~Personal Vehicle~s~ saved for %s at this home spot.", GetSlotSection(slot));
-    ShowNotification(msg);
+    if (diskOk)
+        ShowNotification("~b~Personal Vehicle~s~ saved permanently at this Home Spot.");
+    else
+        ShowNotification("~r~Warning:~s~ Vehicle claimed in memory, but disk write was blocked!");
 }
 
-void ReleasePersonalVehicle(int slot)
+static void ReleaseVehicleForSlot(int slot)
 {
     if (slot < 0 || slot > 2)
         return;
 
-    RemoveActiveBlip();
+    RemoveAllBlips();
     if (g_activeVeh != 0 && ENTITY::DOES_ENTITY_EXIST(g_activeVeh))
     {
-        VEHICLE::SET_VEHICLE_DOORS_LOCKED(g_activeVeh, 1);
         FlashLightsAndChirp(g_activeVeh, false);
-        ENTITY::SET_ENTITY_AS_NO_LONGER_NEEDED(&g_activeVeh);
+        __try
+        {
+            VEHICLE::SET_VEHICLE_DOORS_LOCKED(g_activeVeh, 1);
+            ENTITY::SET_ENTITY_AS_NO_LONGER_NEEDED(&g_activeVeh);
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {}
     }
 
     g_activeVeh = 0;
-    g_wasPlayerInActiveVeh = false;
-    g_wreckNotified = false;
-    g_slots[slot].valid = false;
-    SaveSlotToIni(slot);
+    g_wasInActiveVeh = false;
+    g_isDestroyedState = false;
+    g_wreckTime = 0;
 
-    AUDIO::PLAY_SOUND_FRONTEND(-1, (char*)"CANCEL", (char*)"HUD_MINI_GAME_SOUNDSET", true);
+    memset(&g_slots[slot], 0, sizeof(SavedVehicleData));
+    SaveAllSlotsToDisk();
+
+    SafePlaySound("CANCEL", "HUD_MINI_GAME_SOUNDSET");
     ShowNotification("~y~Personal Vehicle~s~ removed.");
 }
 
-void ToggleVehicleDoorLock(int slot, Ped playerPed)
+static void ToggleDoorLocks(Ped playerPed, int slot)
 {
     if (slot < 0 || slot > 2 || !g_slots[slot].valid)
         return;
 
-    if (g_activeVeh == 0 || !ENTITY::DOES_ENTITY_EXIST(g_activeVeh) || IsVehicleDestroyedOrDrowned(g_activeVeh))
+    if (g_activeVeh == 0 || !ENTITY::DOES_ENTITY_EXIST(g_activeVeh))
     {
-        ShowNotification("~y~Personal Vehicle~s~ is not nearby.");
+        ShowNotification("Move closer to your ~b~Personal Vehicle~s~ to use the keyfob.");
         return;
     }
 
-    // Prevent locking the player inside when seated
-    if (PED::IS_PED_IN_VEHICLE(playerPed, g_activeVeh, false) && !g_slots[slot].doorsLocked)
+    // Never trap the player inside by locking while seated
+    if (PED::IS_PED_IN_VEHICLE(playerPed, g_activeVeh, FALSE))
     {
-        ShowNotification("Step outside your vehicle to lock the doors.");
+        g_slots[slot].doorsLocked = 0;
+        ApplyPersonalVehicleFlags(g_activeVeh, 0);
+        SaveAllSlotsToDisk();
+        ShowNotification("~g~Personal Vehicle~s~ unlocked.");
         return;
     }
 
-    g_slots[slot].doorsLocked = !g_slots[slot].doorsLocked;
-    VEHICLE::SET_VEHICLE_DOORS_LOCKED(g_activeVeh, g_slots[slot].doorsLocked ? 2 : 1);
-
-    // Only write the single DoorsLocked key to avoid full-file disk stutter
-    WriteIntIni(GetSlotSection(slot), "DoorsLocked", g_slots[slot].doorsLocked ? 1 : 0);
-    FlushIniCache();
+    g_slots[slot].doorsLocked = g_slots[slot].doorsLocked ? 0 : 1;
+    ApplyPersonalVehicleFlags(g_activeVeh, g_slots[slot].doorsLocked);
+    SaveAllSlotsToDisk();
 
     FlashLightsAndChirp(g_activeVeh, true);
     if (g_slots[slot].doorsLocked)
-        ShowNotification("Personal Vehicle ~r~Locked~s~.");
+        ShowNotification("~r~Personal Vehicle~s~ doors locked.");
     else
-        ShowNotification("Personal Vehicle ~g~Unlocked~s~.");
+        ShowNotification("~g~Personal Vehicle~s~ doors unlocked.");
 }
 
-bool ChargeMorsMutualFee(int slot, int cost)
+static bool DeductMorsInsuranceFee(int slot, int cost)
 {
-    if (!g_cfg.enableInsuranceFee || cost <= 0)
+    if (cost <= 0)
         return true;
 
-    const char* statName = "SP0_TOTAL_CASH";
-    if (slot == 1) statName = "SP1_TOTAL_CASH";
-    else if (slot == 2) statName = "SP2_TOTAL_CASH";
-
-    Hash statHash = GAMEPLAY::GET_HASH_KEY((char*)statName);
-    int currentCash = 0;
-    if (!STATS::STAT_GET_INT(statHash, &currentCash, -1))
+    const char* statNames[3] = { "SP0_TOTAL_CASH", "SP1_TOTAL_CASH", "SP2_TOTAL_CASH" };
+    if (slot < 0 || slot > 2)
         return true;
 
-    if (currentCash < cost)
+    __try
     {
-        char msg[128];
-        sprintf_s(msg, sizeof(msg), "~r~Mors Mutual:~s~ You need $%d to replace your Personal Vehicle.", cost);
-        ShowNotification(msg);
-        return false;
+        Hash statHash = GAMEPLAY::GET_HASH_KEY((char*)statNames[slot]);
+        int cash = 0;
+        if (STATS::STAT_GET_INT(statHash, &cash, -1))
+        {
+            if (cash < cost)
+                return false;
+            STATS::STAT_SET_INT(statHash, cash - cost, TRUE);
+        }
     }
-
-    STATS::STAT_SET_INT(statHash, currentCash - cost, true);
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
     return true;
 }
 
-void DeliverPersonalVehicleMechanic(int slot, Ped playerPed)
+static void DeliverPersonalVehicleByMechanic(Ped playerPed, int slot)
 {
     if (slot < 0 || slot > 2 || !g_slots[slot].valid)
     {
-        ShowNotification("No Personal Vehicle saved. Press ~b~L~s~ in or near a car first.");
+        ShowNotification("No saved ~b~Personal Vehicle~s~ for this character.");
         return;
     }
 
-    if (IsMissionOrCutsceneActive())
+    if (PED::IS_PED_IN_ANY_VEHICLE(playerPed, FALSE))
     {
-        ShowNotification("Mechanic unavailable during missions or cutscenes.");
+        ShowNotification("Step out on foot to request ~b~Mechanic Delivery~s~.");
         return;
     }
 
-    if (PED::IS_PED_IN_ANY_VEHICLE(playerPed, false))
+    bool needsInsurance = g_isDestroyedState || (g_activeVeh != 0 && IsVehicleDestroyedOrSunk(g_activeVeh));
+    if (needsInsurance && g_cfg.enableInsuranceFee && g_cfg.insuranceCost > 0)
     {
-        ShowNotification("Step out onto the roadside to call the Mechanic.");
-        return;
-    }
-
-    bool wasDestroyed = (g_activeVeh != 0 && ENTITY::DOES_ENTITY_EXIST(g_activeVeh) && IsVehicleDestroyedOrDrowned(g_activeVeh));
-    if (wasDestroyed)
-    {
-        if (!ChargeMorsMutualFee(slot, g_cfg.insuranceCost))
-            return;
-    }
-
-    // Find nearest roadside vehicle node behind player camera/heading
-    Vector3 pPos = ENTITY::GET_ENTITY_COORDS(playerPed, true);
-    Vector3 fwd = ENTITY::GET_ENTITY_FORWARD_VECTOR(playerPed);
-    float searchX = pPos.x - (fwd.x * 12.0f);
-    float searchY = pPos.y - (fwd.y * 12.0f);
-    float searchZ = pPos.z;
-
-    Vector3 outNode;
-    float outHeading = ENTITY::GET_ENTITY_HEADING(playerPed);
-    bool foundNode = (PATHFIND::GET_CLOSEST_VEHICLE_NODE_WITH_HEADING(
-        searchX, searchY, searchZ, &outNode, &outHeading, 1, 3.0f, 0.0f) != 0);
-
-    if (!foundNode)
-    {
-        outNode.x = pPos.x + (fwd.x * 6.0f);
-        outNode.y = pPos.y + (fwd.y * 6.0f);
-        outNode.z = pPos.z;
-    }
-
-    // Explicitly delete existing active instance before spawning at road node
-    DespawnActiveVehicleEntity();
-
-    g_slots[slot].doorsLocked = false;
-    if (SpawnSavedVehicleAtCoords(slot, outNode.x, outNode.y, outNode.z, outHeading, true))
-    {
-        FlashLightsAndChirp(g_activeVeh, true);
-        if (wasDestroyed)
+        if (!DeductMorsInsuranceFee(slot, g_cfg.insuranceCost))
         {
-            char msg[128];
-            sprintf_s(msg, sizeof(msg), "~g~Mors Mutual:~s~ Replacement delivered (-$%d).", g_cfg.insuranceCost);
+            char msg[96];
+            sprintf_s(msg, "~r~Mors Mutual:~s~ Insufficient funds ($%d required).", g_cfg.insuranceCost);
+            ShowNotification(msg);
+            return;
+        }
+    }
+
+    Vector3 pPos = ENTITY::GET_ENTITY_COORDS(playerPed, TRUE);
+    Vector3 outPos = { pPos.x + 12.0f, pPos.y + 12.0f, pPos.z };
+    float outHeading = ENTITY::GET_ENTITY_HEADING(playerPed);
+
+    // Find valid road node ~20m behind camera/player
+    __try
+    {
+        Vector3 camRot = CAM::GET_GAMEPLAY_CAM_ROT(2);
+        float rad = camRot.z * 0.0174532925f;
+        float behindX = pPos.x + sinf(rad) * 22.0f;
+        float behindY = pPos.y - cosf(rad) * 22.0f;
+
+        Vector3 nodePos = { 0, 0, 0 };
+        float nodeHeading = 0.0f;
+        if (PATHFIND::GET_CLOSEST_VEHICLE_NODE_WITH_HEADING(behindX, behindY, pPos.z, &nodePos, &nodeHeading, 1, 3.0f, 0))
+        {
+            float d = CalcDist3D(pPos.x, pPos.y, pPos.z, nodePos.x, nodePos.y, nodePos.z);
+            if (d >= 5.0f && d <= 120.0f)
+            {
+                outPos = nodePos;
+                outHeading = nodeHeading;
+            }
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
+
+    // Always unlock doors on Mechanic delivery & delete previous distant instance first
+    g_slots[slot].doorsLocked = 0;
+    SafeDeleteActiveVehicle();
+
+    if (SpawnSavedVehicleAt(slot, outPos.x, outPos.y, outPos.z, outHeading, false))
+    {
+        SafePlaySound("CONFIRM_BEEP", "HUD_MINI_GAME_SOUNDSET");
+        if (needsInsurance && g_cfg.enableInsuranceFee && g_cfg.insuranceCost > 0)
+        {
+            char msg[112];
+            sprintf_s(msg, "~b~Mors Mutual & Mechanic:~s~ Repaired & delivered (-$%d).", g_cfg.insuranceCost);
             ShowNotification(msg);
         }
         else
         {
-            ShowNotification("~g~Mechanic:~s~ Your Personal Vehicle has been delivered nearby.");
+            ShowNotification("~b~Mechanic:~s~ Personal Vehicle delivered nearby.");
         }
     }
     else
     {
-        ShowNotification("~r~Mechanic:~s~ Could not find a clear road nearby.");
+        ShowNotification("~r~Mechanic:~s~ Could not deliver to this area.");
     }
 }
 
 // ----------------------------------------------------------------------------
 // Main Script Loop
 // ----------------------------------------------------------------------------
-
 void ScriptMain()
 {
-    LoadOrCreateConfig();
-    LoadAllSlotsFromIni();
+    memset(g_slots, 0, sizeof(g_slots));
+    InitStoragePaths();
+    LoadOptionalConfigIni();
+    LoadAllSlotsFromDisk();
 
-    // Wait for Story Mode player ped to finish initial loading screen
+    // Wait safely until Story Mode finishes loading and a real protagonist is active
     while (true)
     {
-        WAIT(250);
-        Player pl = PLAYER::PLAYER_ID();
-        Ped ped = PLAYER::PLAYER_PED_ID();
-        if (ENTITY::DOES_ENTITY_EXIST(ped) &&
-            !ENTITY::IS_ENTITY_DEAD(ped) &&
-            PLAYER::IS_PLAYER_PLAYING(pl))
+        WAIT(500);
+        bool ready = false;
+        __try
         {
-            break;
+            Player pl = PLAYER::PLAYER_ID();
+            Ped ped = PLAYER::PLAYER_PED_ID();
+            if (PLAYER::IS_PLAYER_PLAYING(pl) &&
+                ped != 0 &&
+                ENTITY::DOES_ENTITY_EXIST(ped) &&
+                !ENTITY::IS_ENTITY_DEAD(ped) &&
+                GetCurrentProtagonistSlot() >= 0)
+            {
+                ready = true;
+            }
         }
+        __except (EXCEPTION_EXECUTE_HANDLER) { ready = false; }
+
+        if (ready)
+            break;
     }
-    WAIT(2500);
+
+    // Re-read disk once Story Mode save finishes initializing
+    WAIT(1500);
+    LoadAllSlotsFromDisk();
 
     while (true)
     {
         WAIT(0);
 
-        Player player = PLAYER::PLAYER_ID();
-        Ped playerPed = PLAYER::PLAYER_PED_ID();
-        if (!ENTITY::DOES_ENTITY_EXIST(playerPed))
+        Player player = 0;
+        Ped playerPed = 0;
+        bool pedValid = false;
+
+        __try
+        {
+            player = PLAYER::PLAYER_ID();
+            playerPed = PLAYER::PLAYER_PED_ID();
+            pedValid = (playerPed != 0 && ENTITY::DOES_ENTITY_EXIST(playerPed));
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) { pedValid = false; }
+
+        if (!pedValid)
             continue;
 
-        // Track Wasted or Busted state
-        bool isDeadOrArrested =
-            ENTITY::IS_ENTITY_DEAD(playerPed) ||
-            PLAYER::IS_PLAYER_BEING_ARRESTED(player, true);
+        // Track Wasted or Busted
+        bool deadOrBusted = false;
+        __try
+        {
+            deadOrBusted = (ENTITY::IS_ENTITY_DEAD(playerPed) != 0) ||
+                           (PLAYER::IS_PLAYER_BEING_ARRESTED(player, TRUE) != 0);
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) { deadOrBusted = false; }
 
-        if (isDeadOrArrested)
+        if (deadOrBusted)
         {
             g_wasDeadOrArrested = true;
             continue;
         }
 
-        int currentSlot = GetCurrentProtagonistSlot();
-        if (currentSlot < 0)
+        int slot = GetCurrentProtagonistSlot();
+        if (slot < 0)
             continue;
 
-        // Handle character switch (Michael <-> Franklin <-> Trevor)
-        if (currentSlot != g_activeSlot)
+        // Periodically verify disk data if user loaded a save game mid-session
+        DWORD now = GetTickCount();
+        if (now - g_lastDiskVerify > 5000)
         {
-            DespawnActiveVehicleEntity();
-            g_activeSlot = currentSlot;
-            g_wreckNotified = false;
-            g_lastSpawnAttemptTick = 0;
+            g_lastDiskVerify = now;
+            if (!g_slots[0].valid && !g_slots[1].valid && !g_slots[2].valid)
+                LoadAllSlotsFromDisk();
         }
 
-        // After Wasted or Busted recovery, return Personal Vehicle to saved Home spot
+        // Character switch handling (Michael <-> Franklin <-> Trevor)
+        if (slot != g_activeSlot)
+        {
+            SafeDeleteActiveVehicle();
+            RemoveAllBlips();
+            g_activeSlot = slot;
+            g_isDestroyedState = false;
+            g_wreckTime = 0;
+            g_lastStreamCheck = 0;
+        }
+
+        // After Wasted / Busted recovery, clean up distant car so it resets cleanly at Home Spot
         if (g_wasDeadOrArrested)
         {
             g_wasDeadOrArrested = false;
-            WAIT(1000);
-            if (g_slots[g_activeSlot].valid)
-            {
-                DespawnActiveVehicleEntity();
-                g_lastSpawnAttemptTick = 0;
-            }
+            WAIT(1200);
+            SafeDeleteActiveVehicle();
+            g_isDestroyedState = false;
+            g_wreckTime = 0;
+            g_lastStreamCheck = 0;
+            continue;
         }
 
-        bool busyMissionOrCutscene = IsMissionOrCutsceneActive();
+        bool missionOrCutscene = SafeIsMissionOrCutsceneActive();
 
-        // Manage active Personal Vehicle persistence, distance streaming, and wreck state
-        if (g_slots[g_activeSlot].valid)
+        // Manage saved Personal Vehicle for active character
+        if (g_slots[slot].valid)
         {
-            SavedVehicleData& d = g_slots[g_activeSlot];
-            Vector3 pPos = ENTITY::GET_ENTITY_COORDS(playerPed, true);
+            SavedVehicleData& d = g_slots[slot];
 
+            // Auto-unlock doors if player is near & locked doors would block entry, OR let player toggle with K
             if (g_activeVeh != 0 && ENTITY::DOES_ENTITY_EXIST(g_activeVeh))
             {
-                if (IsVehicleDestroyedOrDrowned(g_activeVeh))
+                if (IsVehicleDestroyedOrSunk(g_activeVeh))
                 {
-                    RemoveActiveBlip();
-                    if (!g_wreckNotified)
+                    RemoveAllBlips();
+                    if (!g_isDestroyedState)
                     {
-                        g_wreckNotified = true;
-                        ShowNotification("~r~Personal Vehicle~s~ destroyed! Press ~b~N~s~ for Mors Mutual replacement.");
+                        g_isDestroyedState = true;
+                        g_wreckTime = now;
+                        ShowNotification("~r~Personal Vehicle~s~ destroyed! It will respawn at Home (or press ~b~N~s~ for Mors Mutual).");
+                    }
+                    else
+                    {
+                        Vector3 pPos = ENTITY::GET_ENTITY_COORDS(playerPed, TRUE);
+                        Vector3 vPos = ENTITY::GET_ENTITY_COORDS(g_activeVeh, TRUE);
+                        float distWreck = CalcDist3D(pPos.x, pPos.y, pPos.z, vPos.x, vPos.y, vPos.z);
+
+                        if (!PED::IS_PED_IN_VEHICLE(playerPed, g_activeVeh, FALSE) &&
+                            (distWreck > 65.0f || (now - g_wreckTime > 18000)))
+                        {
+                            SafeDeleteActiveVehicle();
+                            g_isDestroyedState = false;
+                            g_wreckTime = 0;
+                        }
                     }
                 }
                 else
                 {
-                    bool inVehNow = (PED::IS_PED_IN_VEHICLE(playerPed, g_activeVeh, false) != 0);
+                    // Ensure Rockstar garage/world cleanup never strips mission entity protection
+                    if (!missionOrCutscene && !ENTITY::IS_ENTITY_A_MISSION_ENTITY(g_activeVeh))
+                        ApplyPersonalVehicleFlags(g_activeVeh, d.doorsLocked);
 
-                    // Auto-unlock doors if player is seated inside so they are never trapped
+                    bool inVehNow = (PED::IS_PED_IN_VEHICLE(playerPed, g_activeVeh, FALSE) != 0);
+
+                    // Auto-unlock while player is inside
                     if (inVehNow && d.doorsLocked)
                     {
-                        d.doorsLocked = false;
-                        VEHICLE::SET_VEHICLE_DOORS_LOCKED(g_activeVeh, 1);
+                        d.doorsLocked = 0;
+                        ApplyPersonalVehicleFlags(g_activeVeh, 0);
                     }
 
-                    // Auto-save upgrades after LS Customs (and optionally parking coords) on exit
-                    if (g_wasPlayerInActiveVeh && !inVehNow)
+                    // Auto-save LS Customs upgrades & paint when stepping out!
+                    // Updates Home coordinates ONLY if AutoSaveOnExit=1 in PersonalVehicle.ini.
+                    if (g_wasInActiveVeh && !inVehNow)
                     {
-                        CaptureVehicleCustomization(g_activeVeh, d, g_cfg.autoSaveOnExit);
-                        SaveSlotToIni(g_activeSlot);
+                        CaptureVehicleData(g_activeVeh, d, g_cfg.autoSaveOnExit != 0);
+                        SaveAllSlotsToDisk();
                     }
-                    g_wasPlayerInActiveVeh = inVehNow;
+                    g_wasInActiveVeh = inVehNow;
 
-                    // Distance-based despawn (>250m) when paused outside missions/cutscenes
-                    if (!inVehNow && !busyMissionOrCutscene)
+                    // Distance-based streaming (>250m despawn only if vehicle is parked near Home Spot)
+                    if (!missionOrCutscene && !inVehNow && (now - g_lastStreamCheck > 1000))
                     {
-                        Vector3 vPos = ENTITY::GET_ENTITY_COORDS(g_activeVeh, true);
-                        float distToVeh = SYSTEM::VDIST(pPos.x, pPos.y, pPos.z, vPos.x, vPos.y, vPos.z);
-                        if (distToVeh > 250.0f)
+                        g_lastStreamCheck = now;
+                        Vector3 pPos = ENTITY::GET_ENTITY_COORDS(playerPed, TRUE);
+                        Vector3 vPos = ENTITY::GET_ENTITY_COORDS(g_activeVeh, TRUE);
+                        float distPlayerToCar = CalcDist3D(pPos.x, pPos.y, pPos.z, vPos.x, vPos.y, vPos.z);
+                        float distCarToHome = CalcDist3D(vPos.x, vPos.y, vPos.z, d.x, d.y, d.z);
+
+                        // Despawn cleanly when >250m away & parked at home so it never falls into unloaded void
+                        if (distPlayerToCar > 250.0f && distCarToHome < 15.0f)
                         {
-                            // Keep saved home coordinates unless AutoSaveOnExit is enabled
-                            if (g_cfg.autoSaveOnExit)
-                            {
-                                d.x = vPos.x;
-                                d.y = vPos.y;
-                                d.z = vPos.z;
-                                d.heading = ENTITY::GET_ENTITY_HEADING(g_activeVeh);
-                                SaveSlotToIni(g_activeSlot);
-                            }
-                            DespawnActiveVehicleEntity();
+                            SafeDeleteActiveVehicle();
                         }
                     }
                 }
             }
             else
             {
-                // Spawn when player enters within 200m of saved Home Spot (paused during missions/cutscenes)
-                g_activeVeh = 0;
-                if (!busyMissionOrCutscene)
+                // Vehicle is currently streamed out: spawn at Home Spot when player comes within 180m
+                g_wasInActiveVeh = false;
+                if (!missionOrCutscene && !g_isDestroyedState && (now - g_lastStreamCheck > 800))
                 {
-                    float distToHome = SYSTEM::VDIST(pPos.x, pPos.y, pPos.z, d.x, d.y, d.z);
-                    if (distToHome <= 200.0f && (GetTickCount() - g_lastSpawnAttemptTick > 2500))
+                    g_lastStreamCheck = now;
+                    Vector3 pPos = ENTITY::GET_ENTITY_COORDS(playerPed, TRUE);
+                    float distToHome = CalcDist3D(pPos.x, pPos.y, pPos.z, d.x, d.y, d.z);
+                    if (distToHome <= 180.0f)
                     {
-                        g_lastSpawnAttemptTick = GetTickCount();
-                        SpawnSavedVehicleAtCoords(g_activeSlot, d.x, d.y, d.z, d.heading, true);
+                        SpawnSavedVehicleAt(slot, d.x, d.y, d.z, d.heading, true);
                     }
                 }
             }
 
-            UpdatePersonalBlip(playerPed, g_activeSlot);
+            UpdateBlips(playerPed, slot);
         }
         else
         {
-            RemoveActiveBlip();
+            RemoveAllBlips();
         }
 
-        // --------------------------------------------------------------------
-        // Hotkeys: Claim/Release (L), Mechanic/Insurance (N), Lock/Unlock (K)
-        // --------------------------------------------------------------------
-        bool isPauseOpen = (UI::IS_PAUSE_MENU_ACTIVE() != 0);
+        // Ignore hotkeys while pause menu or cutscenes are active
+        bool pauseActive = false;
+        __try { pauseActive = (UI::IS_PAUSE_MENU_ACTIVE() != 0); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { pauseActive = false; }
+        if (pauseActive || missionOrCutscene)
+            continue;
 
-        bool claimPressed = (!isPauseOpen) && ((GetAsyncKeyState(g_cfg.claimKey) & 0x8000) != 0);
-        if (claimPressed && !g_claimKeyDown)
+        // 1. CLAIM / RELEASE KEY ('L' = 0x4C by default) - Works inside OR within 5m outside
+        bool claimDown = (GetAsyncKeyState(g_cfg.claimKey) & 0x8000) != 0;
+        if (claimDown && !g_claimWasDown)
         {
-            g_claimKeyDown = true;
+            g_claimWasDown = true;
             Vehicle targetVeh = 0;
 
-            if (PED::IS_PED_IN_ANY_VEHICLE(playerPed, false))
+            __try
             {
-                targetVeh = PED::GET_VEHICLE_PED_IS_IN(playerPed, false);
-            }
-            else
-            {
-                Vector3 pPos = ENTITY::GET_ENTITY_COORDS(playerPed, true);
-                targetVeh = VEHICLE::GET_CLOSEST_VEHICLE(pPos.x, pPos.y, pPos.z, 5.0f, 0, 71);
-
-                if (g_activeVeh != 0 && ENTITY::DOES_ENTITY_EXIST(g_activeVeh))
+                if (PED::IS_PED_IN_ANY_VEHICLE(playerPed, FALSE))
                 {
-                    Vector3 aPos = ENTITY::GET_ENTITY_COORDS(g_activeVeh, true);
-                    if (SYSTEM::VDIST(pPos.x, pPos.y, pPos.z, aPos.x, aPos.y, aPos.z) <= 5.0f)
-                        targetVeh = g_activeVeh;
+                    targetVeh = PED::GET_VEHICLE_PED_IS_IN(playerPed, FALSE);
+                }
+                else
+                {
+                    Vector3 pPos = ENTITY::GET_ENTITY_COORDS(playerPed, TRUE);
+                    targetVeh = VEHICLE::GET_CLOSEST_VEHICLE(pPos.x, pPos.y, pPos.z, 5.0f, 0, 71);
+
+                    if (g_activeVeh != 0 && ENTITY::DOES_ENTITY_EXIST(g_activeVeh))
+                    {
+                        Vector3 aPos = ENTITY::GET_ENTITY_COORDS(g_activeVeh, TRUE);
+                        if (CalcDist3D(pPos.x, pPos.y, pPos.z, aPos.x, aPos.y, aPos.z) <= 5.5f)
+                            targetVeh = g_activeVeh;
+                    }
                 }
             }
+            __except (EXCEPTION_EXECUTE_HANDLER) { targetVeh = 0; }
 
-            if (targetVeh != 0 && ENTITY::DOES_ENTITY_EXIST(targetVeh) && !IsVehicleDestroyedOrDrowned(targetVeh))
+            if (targetVeh != 0 && ENTITY::DOES_ENTITY_EXIST(targetVeh) && !IsVehicleDestroyedOrSunk(targetVeh))
             {
-                if (g_slots[g_activeSlot].valid && targetVeh == g_activeVeh)
-                    ReleasePersonalVehicle(g_activeSlot);
+                if (g_slots[slot].valid && targetVeh == g_activeVeh)
+                    ReleaseVehicleForSlot(slot);
                 else
-                    ClaimPersonalVehicle(g_activeSlot, targetVeh);
+                    ClaimVehicleForSlot(slot, targetVeh);
             }
         }
-        else if (!claimPressed)
+        else if (!claimDown)
         {
-            g_claimKeyDown = false;
+            g_claimWasDown = false;
         }
 
-        bool deliverPressed = (!isPauseOpen) && ((GetAsyncKeyState(g_cfg.deliverKey) & 0x8000) != 0);
-        if (deliverPressed && !g_deliverKeyDown)
+        // 2. MECHANIC DELIVERY & MORS MUTUAL KEY ('N' = 0x4E by default)
+        bool deliverDown = (GetAsyncKeyState(g_cfg.deliverKey) & 0x8000) != 0;
+        if (deliverDown && !g_deliverWasDown)
         {
-            g_deliverKeyDown = true;
-            DeliverPersonalVehicleMechanic(g_activeSlot, playerPed);
+            g_deliverWasDown = true;
+            DeliverPersonalVehicleByMechanic(playerPed, slot);
         }
-        else if (!deliverPressed)
+        else if (!deliverDown)
         {
-            g_deliverKeyDown = false;
+            g_deliverWasDown = false;
         }
 
-        bool lockPressed = (!isPauseOpen) && ((GetAsyncKeyState(g_cfg.lockKey) & 0x8000) != 0);
-        if (lockPressed && !g_lockKeyDown)
+        // 3. KEYFOB DOOR LOCK KEY ('K' = 0x4B by default)
+        bool lockDown = (GetAsyncKeyState(g_cfg.lockKey) & 0x8000) != 0;
+        if (lockDown && !g_lockWasDown)
         {
-            g_lockKeyDown = true;
-            ToggleVehicleDoorLock(g_activeSlot, playerPed);
+            g_lockWasDown = true;
+            ToggleDoorLocks(playerPed, slot);
         }
-        else if (!lockPressed)
+        else if (!lockDown)
         {
-            g_lockKeyDown = false;
+            g_lockWasDown = false;
         }
     }
 }
