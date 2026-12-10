@@ -31,19 +31,20 @@ bool EnsurePtfxAssetLoaded(const char* assetName) {
 }
 
 void TriggerAntiLagPop(Vehicle veh) {
-    if (!ENTITY::DOES_ENTITY_EXIST(veh) || ENTITY::IS_ENTITY_DEAD(veh, false)) {
+    if (!ENTITY::DOES_ENTITY_EXIST(veh) || ENTITY::IS_ENTITY_DEAD(veh)) {
         return;
     }
 
     // Enable native exhaust pops flag on the vehicle
     AUDIO::ENABLE_VEHICLE_EXHAUST_POPS(veh, TRUE);
 
-    // Trigger realistic backfire sound attached to the vehicle
+    // Safe audio bank request + built-in fallback sound
+    AUDIO::REQUEST_SCRIPT_AUDIO_BANK("DLC_AW_ARENA_OFFICE", FALSE);
     int soundVariant = MISC::GET_RANDOM_INT_IN_RANGE(0, 2);
     if (soundVariant == 0) {
         AUDIO::PLAY_SOUND_FROM_ENTITY(-1, "EXHAUST_POP", veh, "DLC_AW_Arena_Office_Sounds", FALSE, 0);
     } else {
-        AUDIO::PLAY_SOUND_FROM_ENTITY(-1, "Remote_Sniper_Fire", veh, "DLC_HEIST_HACKING_SNAKE_SOUNDS", FALSE, 0);
+        AUDIO::PLAY_SOUND_FROM_ENTITY(-1, "FIRE_VEHICLE_CANNON", veh, "DLC_AW_VEHICLE_WEAPONS", FALSE, 0);
     }
 
     // Spawn realistic backfire flames on every valid exhaust pipe
@@ -110,7 +111,7 @@ void ScriptMain() {
         }
 
         Ped playerPed = PLAYER::PLAYER_PED_ID();
-        if (!ENTITY::DOES_ENTITY_EXIST(playerPed) || ENTITY::IS_ENTITY_DEAD(playerPed, false)) {
+        if (!ENTITY::DOES_ENTITY_EXIST(playerPed) || ENTITY::IS_ENTITY_DEAD(playerPed)) {
             continue;
         }
 
@@ -118,8 +119,8 @@ void ScriptMain() {
             Vehicle veh = PED::GET_VEHICLE_PED_IS_IN(playerPed, FALSE);
 
             if (ENTITY::DOES_ENTITY_EXIST(veh) &&
-                VEHICLE::GET_PED_IN_VEHICLE_SEAT(veh, -1, FALSE) == playerPed &&
-                VEHICLE::GET_IS_VEHICLE_ENGINE_RUNNING(veh)) {
+                VEHICLE::GET_PED_IN_VEHICLE_SEAT(veh, -1) == playerPed &&
+                VEHICLE::IS_VEHICLE_DRIVEABLE(veh, FALSE)) {
 
                 if ((GetAsyncKeyState(TRIGGER_KEY) & 0x8000) != 0) {
                     DWORD currentTime = GetTickCount();
