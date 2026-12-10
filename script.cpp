@@ -19,15 +19,16 @@ const std::vector<std::string> EXHAUST_BONES = {
 };
 
 bool EnsurePtfxAssetLoaded(const char* assetName) {
-    if (!STREAMING::HAS_NAMED_PTFX_ASSET_LOADED(assetName)) {
-        STREAMING::REQUEST_NAMED_PTFX_ASSET(assetName);
+    char* mutableName = const_cast<char*>(assetName);
+    if (!STREAMING::HAS_NAMED_PTFX_ASSET_LOADED(mutableName)) {
+        STREAMING::REQUEST_NAMED_PTFX_ASSET(mutableName);
         int timeout = 0;
-        while (!STREAMING::HAS_NAMED_PTFX_ASSET_LOADED(assetName) && timeout < 50) {
+        while (!STREAMING::HAS_NAMED_PTFX_ASSET_LOADED(mutableName) && timeout < 50) {
             WAIT(0);
             timeout++;
         }
     }
-    return STREAMING::HAS_NAMED_PTFX_ASSET_LOADED(assetName);
+    return STREAMING::HAS_NAMED_PTFX_ASSET_LOADED(mutableName);
 }
 
 void TriggerAntiLagPop(Vehicle veh) {
@@ -35,34 +36,31 @@ void TriggerAntiLagPop(Vehicle veh) {
         return;
     }
 
-    // Enable native exhaust pops flag on the vehicle
-    AUDIO::ENABLE_VEHICLE_EXHAUST_POPS(veh, TRUE);
-
-    // Safe audio bank request + built-in fallback sound
-    AUDIO::REQUEST_SCRIPT_AUDIO_BANK("DLC_AW_ARENA_OFFICE", FALSE);
-    int soundVariant = MISC::GET_RANDOM_INT_IN_RANGE(0, 2);
+    // Trigger realistic backfire sound attached to the vehicle
+    int soundVariant = GAMEPLAY::GET_RANDOM_INT_IN_RANGE(0, 2);
     if (soundVariant == 0) {
-        AUDIO::PLAY_SOUND_FROM_ENTITY(-1, "EXHAUST_POP", veh, "DLC_AW_Arena_Office_Sounds", FALSE, 0);
+        AUDIO::PLAY_SOUND_FROM_ENTITY(-1, const_cast<char*>("EXHAUST_POP"), veh, const_cast<char*>("DLC_AW_Arena_Office_Sounds"), FALSE, 0);
     } else {
-        AUDIO::PLAY_SOUND_FROM_ENTITY(-1, "FIRE_VEHICLE_CANNON", veh, "DLC_AW_VEHICLE_WEAPONS", FALSE, 0);
+        AUDIO::PLAY_SOUND_FROM_ENTITY(-1, const_cast<char*>("Remote_Sniper_Fire"), veh, const_cast<char*>("DLC_HEIST_HACKING_SNAKE_SOUNDS"), FALSE, 0);
     }
 
     // Spawn realistic backfire flames on every valid exhaust pipe
     if (EnsurePtfxAssetLoaded("core")) {
         bool foundAnyBone = false;
+        Vector3 vehRot = ENTITY::GET_ENTITY_ROTATION(veh, 2);
 
         for (const std::string& boneName : EXHAUST_BONES) {
-            int boneIndex = ENTITY::GET_ENTITY_BONE_INDEX_BY_NAME(veh, boneName.c_str());
+            int boneIndex = ENTITY::GET_ENTITY_BONE_INDEX_BY_NAME(veh, const_cast<char*>(boneName.c_str()));
             if (boneIndex != -1) {
                 foundAnyBone = true;
-                GRAPHICS::USE_PARTICLE_FX_ASSET("core");
-                float scale = MISC::GET_RANDOM_FLOAT_IN_RANGE(0.85f, 1.35f);
-                GRAPHICS::START_PARTICLE_FX_NON_LOOPED_ON_ENTITY_BONE(
-                    "veh_backfire",
-                    veh,
-                    0.0f, 0.0f, 0.0f,
-                    0.0f, 0.0f, 0.0f,
-                    boneIndex,
+                Vector3 bonePos = ENTITY::GET_WORLD_POSITION_OF_ENTITY_BONE(veh, boneIndex);
+                float scale = GAMEPLAY::GET_RANDOM_FLOAT_IN_RANGE(0.85f, 1.35f);
+
+                GRAPHICS::_SET_PTFX_ASSET_NEXT_CALL(const_cast<char*>("core"));
+                GRAPHICS::START_PARTICLE_FX_NON_LOOPED_AT_COORD(
+                    const_cast<char*>("veh_backfire"),
+                    bonePos.x, bonePos.y, bonePos.z,
+                    vehRot.x, vehRot.y, vehRot.z + 180.0f,
                     scale,
                     FALSE, FALSE, FALSE
                 );
@@ -72,13 +70,14 @@ void TriggerAntiLagPop(Vehicle veh) {
         // Fallback if a custom/modded car has no standard exhaust bone names
         if (!foundAnyBone) {
             Vector3 minDim, maxDim;
-            MISC::GET_MODEL_DIMENSIONS(ENTITY::GET_ENTITY_MODEL(veh), &minDim, &maxDim);
-            GRAPHICS::USE_PARTICLE_FX_ASSET("core");
-            GRAPHICS::START_PARTICLE_FX_NON_LOOPED_ON_ENTITY(
-                "veh_backfire",
-                veh,
-                0.0f, minDim.y, 0.1f,
-                0.0f, 0.0f, 0.0f,
+            GAMEPLAY::GET_MODEL_DIMENSIONS(ENTITY::GET_ENTITY_MODEL(veh), &minDim, &maxDim);
+            Vector3 rearPos = ENTITY::GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS(veh, 0.0f, minDim.y, 0.1f);
+
+            GRAPHICS::_SET_PTFX_ASSET_NEXT_CALL(const_cast<char*>("core"));
+            GRAPHICS::START_PARTICLE_FX_NON_LOOPED_AT_COORD(
+                const_cast<char*>("veh_backfire"),
+                rearPos.x, rearPos.y, rearPos.z,
+                vehRot.x, vehRot.y, vehRot.z + 180.0f,
                 1.0f,
                 FALSE, FALSE, FALSE
             );
@@ -120,7 +119,7 @@ void ScriptMain() {
 
             if (ENTITY::DOES_ENTITY_EXIST(veh) &&
                 VEHICLE::GET_PED_IN_VEHICLE_SEAT(veh, -1) == playerPed &&
-                VEHICLE::IS_VEHICLE_DRIVEABLE(veh, FALSE)) {
+                VEHICLE::GET_IS_VEHICLE_ENGINE_RUNNING(veh)) {
 
                 if ((GetAsyncKeyState(TRIGGER_KEY) & 0x8000) != 0) {
                     DWORD currentTime = GetTickCount();
