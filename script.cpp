@@ -1,354 +1,281 @@
-#include "script.h"
-#include "natives.h"
-#include "nativeCaller.h"
-#include "enums.h"
+#include "inc\main.h"
+#include "inc\natives.h"
+#include "inc\types.h"
+#include "inc\enums.h"
 #include <vector>
 #include <string>
 #include <cmath>
 
-// ============================================================================
-// UniversalBodyKit.asi - Crash-Safe Vehicle Prop Attachment Mod
-// Fixed include paths for root-level ScriptHookV SDK (/I .)
-// Controls:
-//   F7         : Toggle Custom Bodykit Menu
-//   NUMPAD 8/2 : Navigate Up / Down
-//   NUMPAD 4/6 : Adjust Offset (in Fit Mode) / Enter Fit Mode
-//   NUMPAD 5   : Equip / Remove Part
-//   NUMPAD 0   : Back / Close Menu
-// ============================================================================
+// --- BENNY'S GARAGE COORDINATES & DOOR HASH ---
+const float GARAGE_DOOR_X = -205.68f;
+const float GARAGE_DOOR_Y = -1310.68f;
+const float GARAGE_DOOR_Z = 31.30f;
 
-struct PartDefinition {
-    const char* name;
-    const char* category;
-    const char* modelName;
-    const char* targetBone;
-    float offX, offY, offZ;
-    float rotX, rotY, rotZ;
+const float GARAGE_INSIDE_X = -211.86f;
+const float GARAGE_INSIDE_Y = -1324.16f;
+const float GARAGE_INSIDE_Z = 30.89f;
+
+const Hash BENNY_DOOR_HASH = 0x58B3420E; // lr_prop_supermod_door_01
+
+// --- MENU STATE VARIABLES ---
+bool menuOpen = false;
+int currentCategory = 0;
+int selectedIndex = 0;
+bool inSubMenu = false;
+int subSelectedIndex = 0;
+
+struct ModCategory {
+    std::string name;
+    int modType;
+    bool isWheelCategory;
+    int wheelType;
 };
 
-struct AttachedPart {
-    Object handle;
-    int partIndex;
-    float customY;
-    float customZ;
-    float customPitch;
+// All authentic Benny's Original Motor Works categories
+std::vector<ModCategory> bennyCategories = {
+    {"Hydraulics", 38, false, 0},
+    {"Engine Block", 39, false, 0},
+    {"Air Filters & Struts", 40, false, 0},
+    {"Strut Braces", 41, false, 0},
+    {"Trim Design", 27, false, 0},
+    {"Ornaments / Bobbleheads", 28, false, 0},
+    {"Dashboard", 29, false, 0},
+    {"Dial Design", 30, false, 0},
+    {"Door Speakers", 31, false, 0},
+    {"Seats", 32, false, 0},
+    {"Steering Wheels", 33, false, 0},
+    {"Column Shifter Levers", 34, false, 0},
+    {"Plaques", 35, false, 0},
+    {"ICE / Speakers", 36, false, 0},
+    {"Trunk / Subwoofers", 37, false, 0},
+    {"Arch Covers", 42, false, 0},
+    {"Aerials / Antennas", 43, false, 0},
+    {"Trim B / Wings", 44, false, 0},
+    {"Fuel Tank", 45, false, 0},
+    {"Windows", 46, false, 0},
+    {"Liveries", 48, false, 0},
+    {"Spoilers", 0, false, 0},
+    {"Front Bumpers", 1, false, 0},
+    {"Rear Bumpers", 2, false, 0},
+    {"Side Skirts", 3, false, 0},
+    {"Exhausts", 4, false, 0},
+    {"Roll Cages / Chassis", 5, false, 0},
+    {"Grilles", 6, false, 0},
+    {"Hoods", 7, false, 0},
+    {"Fenders", 8, false, 0},
+    {"Roofs", 10, false, 0},
+    {"Benny's Originals Wheels", 23, true, 8},
+    {"Benny's Bespoke Wheels", 23, true, 9}
 };
 
-struct VehicleBuild {
-    Vehicle veh;
-    std::vector<AttachedPart> parts;
-};
-
-// 18 Custom Exterior Parts using verified base-game GTA V prop hashes
-static const std::vector<PartDefinition> g_PartCatalog = {
-    // SPOILERS (4)
-    { "GT Carbon Wing",         "Spoiler",  "imp_prop_impexp_spoiler_01a", "boot",       0.0f, -0.35f,  0.18f,  0.0f, 0.0f, 0.0f },
-    { "Time Attack Aero Wing",  "Spoiler",  "imp_prop_impexp_spoiler_02a", "boot",       0.0f, -0.38f,  0.22f,  0.0f, 0.0f, 0.0f },
-    { "Drift Chassis Wing",     "Spoiler",  "imp_prop_impexp_spoiler_03a", "boot",       0.0f, -0.40f,  0.25f,  0.0f, 0.0f, 0.0f },
-    { "Ducktail Street Lip",    "Spoiler",  "imp_prop_impexp_spoiler_04a", "boot",       0.0f, -0.32f,  0.12f,  0.0f, 0.0f, 0.0f },
-
-    // EXHAUSTS (4)
-    { "Titanium Dual Tip",      "Exhaust",  "imp_prop_impexp_exhaust_01",  "exhaust",    0.0f, -0.10f,  0.00f,  0.0f, 0.0f, 0.0f },
-    { "Shotgun Blast Pipes",    "Exhaust",  "imp_prop_impexp_exhaust_02",  "exhaust",    0.0f, -0.12f,  0.04f, -15.0f, 0.0f, 0.0f },
-    { "Quad Oval Muffler",      "Exhaust",  "imp_prop_impexp_exhaust_03",  "exhaust",    0.0f, -0.08f,  0.00f,  0.0f, 0.0f, 0.0f },
-    { "Side-Exit Drag Pipe",    "Exhaust",  "imp_prop_impexp_exhaust_04",  "chassis",    0.85f, -0.40f, -0.25f, 0.0f, 0.0f, -90.0f },
-
-    // HOODS & SCOOPS (4)
-    { "Vented Carbon Bonnet",   "Bonnet",   "imp_prop_impexp_bonnet_01a",  "bonnet",     0.0f,  0.05f,  0.03f,  0.0f, 0.0f, 0.0f },
-    { "Cowl Induction Hood",    "Bonnet",   "imp_prop_impexp_bonnet_02a",  "bonnet",     0.0f,  0.05f,  0.04f,  0.0f, 0.0f, 0.0f },
-    { "Twin-Turbo Air Intake",  "Bonnet",   "imp_prop_impexp_bonnet_03a",  "bonnet",     0.0f,  0.10f,  0.05f,  0.0f, 0.0f, 0.0f },
-    { "Blower Supercharger",    "Bonnet",   "prop_car_engine_01",          "bonnet",     0.0f,  0.15f,  0.14f,  0.0f, 0.0f, 0.0f },
-
-    // SKIRTS & BUMPERS (3)
-    { "Aero Carbon Side Skirt", "Skirts",   "imp_prop_impexp_rear_bumper_01a", "chassis",  0.0f, -1.95f, -0.18f, 0.0f, 0.0f, 0.0f },
-    { "Widebody Rear Diffuser", "Bumper",   "imp_prop_impexp_rear_bumper_02a", "chassis",  0.0f, -2.00f, -0.15f, 0.0f, 0.0f, 0.0f },
-    { "Front Splitter Lip",     "Bumper",   "imp_prop_impexp_front_bumper_01a","chassis",  0.0f,  1.95f, -0.18f, 0.0f, 0.0f, 0.0f },
-
-    // ROOF & OFFROAD / BIKE GEAR (3)
-    { "Roof Vortex Scoop",      "Roof",     "imp_prop_impexp_bonnet_04a",  "chassis",    0.0f, -0.15f,  0.68f,  0.0f, 0.0f, 0.0f },
-    { "Rally Roof Lightbar",    "Roof",     "prop_worklight_03b",          "chassis",    0.0f,  0.35f,  0.72f,  0.0f, 0.0f, 0.0f },
-    { "Rear Cargo / Nitrous",   "Special",  "prop_gascyl_01a",             "chassis",    0.0f, -0.65f,  0.15f, 90.0f, 0.0f, 0.0f }
-};
-
-static std::vector<VehicleBuild> g_Builds;
-static bool g_MenuOpen = false;
-static int g_SelectedIndex = 0;
-static int g_SubMode = 0; // 0 = Select Part, 1 = Fine-Tune Position
-
-// Safe direct native wrappers (compatible with all ScriptHookV SDK versions)
-inline bool SafeDoesEntityExist(Entity e) {
-    return e != 0 && invoke<BOOL>(0x7239B21A38F536BA, e) != FALSE;
+// --- HELPER FUNCTIONS ---
+void ShowHelpText(const char* text) {
+    invoke<Void>(0x8509B634FBE7DA11, "STRING"); // BEGIN_TEXT_COMMAND_DISPLAY_HELP
+    invoke<Void>(0x6C188BE134E074AA, text);     // ADD_TEXT_COMPONENT_SUBSTRING_PLAYER_NAME
+    invoke<Void>(0x238FFE5C7B0498A6, 0, false, true, -1); // END_TEXT_COMMAND_DISPLAY_HELP
 }
 
-inline void SafeDeleteObject(Object* obj) {
-    if (obj && *obj != 0 && SafeDoesEntityExist(*obj)) {
-        invoke<Void>(0xAE3CBE5BF394C9C9, *obj, TRUE, TRUE); // SET_ENTITY_AS_MISSION_ENTITY
-        invoke<Void>(0x539E0AE3E6634B9F, obj);              // DELETE_OBJECT
-    }
-    if (obj) *obj = 0;
+void DrawRect(float x, float y, float width, float height, int r, int g, int b, int a) {
+    invoke<Void>(0x3A618A217E5154F0, x, y, width, height, r, g, b, a, false);
 }
 
-inline Hash SafeGetHashKey(const char* str) {
-    return invoke<Hash>(0xD24D37CC275948CC, str);
-}
-
-inline int SafeGetBoneIndex(Entity e, const char* boneName) {
-    return invoke<int>(0xFB71170B7E76ACBA, e, boneName); // GET_ENTITY_BONE_INDEX_BY_NAME
-}
-
-// Cleanup any deleted vehicles or invalid objects to prevent memory leaks/crashes
-void PruneInvalidBuilds() {
-    for (int i = (int)g_Builds.size() - 1; i >= 0; --i) {
-        if (!SafeDoesEntityExist(g_Builds[i].veh)) {
-            for (auto& p : g_Builds[i].parts) {
-                SafeDeleteObject(&p.handle);
-            }
-            g_Builds.erase(g_Builds.begin() + i);
-        } else {
-            for (int j = (int)g_Builds[i].parts.size() - 1; j >= 0; --j) {
-                if (!SafeDoesEntityExist(g_Builds[i].parts[j].handle)) {
-                    g_Builds[i].parts.erase(g_Builds[i].parts.begin() + j);
-                }
-            }
-        }
-    }
-}
-
-VehicleBuild* GetOrCreateBuild(Vehicle veh) {
-    for (auto& b : g_Builds) {
-        if (b.veh == veh) return &b;
-    }
-    VehicleBuild nb;
-    nb.veh = veh;
-    g_Builds.push_back(nb);
-    return &g_Builds.back();
-}
-
-void ReattachPart(Vehicle veh, AttachedPart& ap) {
-    if (!SafeDoesEntityExist(veh) || !SafeDoesEntityExist(ap.handle)) return;
-    const PartDefinition& def = g_PartCatalog[ap.partIndex];
-
-    int boneIdx = SafeGetBoneIndex(veh, def.targetBone);
-    if (boneIdx == -1) {
-        boneIdx = SafeGetBoneIndex(veh, "chassis");
-        if (boneIdx == -1) boneIdx = 0;
-    }
-
-    invoke<Void>(0x6B9BBD38AB0796DF, // ATTACH_ENTITY_TO_ENTITY
-        ap.handle, veh, boneIdx,
-        def.offX, def.offY + ap.customY, def.offZ + ap.customZ,
-        def.rotX + ap.customPitch, def.rotY, def.rotZ,
-        FALSE, FALSE, FALSE, FALSE, 2, TRUE);
-}
-
-void TogglePartOnVehicle(Vehicle veh, int partIdx) {
-    if (!SafeDoesEntityExist(veh) || partIdx < 0 || partIdx >= (int)g_PartCatalog.size()) return;
-    VehicleBuild* build = GetOrCreateBuild(veh);
-
-    // Check if already equipped -> remove it
-    for (int i = 0; i < (int)build->parts.size(); ++i) {
-        if (build->parts[i].partIndex == partIdx) {
-            SafeDeleteObject(&build->parts[i].handle);
-            build->parts.erase(build->parts.begin() + i);
-            return;
-        }
-    }
-
-    // Request model safely with a frame timeout so it never hangs
-    const PartDefinition& def = g_PartCatalog[partIdx];
-    Hash modelHash = SafeGetHashKey(def.modelName);
-    if (!invoke<BOOL>(0xC0296A2EDF545E92, modelHash)) return; // IS_MODEL_IN_CDIMAGE
-
-    invoke<Void>(0x963D27A58DF860AC, modelHash); // REQUEST_MODEL
-    int attempts = 0;
-    while (!invoke<BOOL>(0x98A4EB5D89A0C952, modelHash) && attempts < 100) { // HAS_MODEL_LOADED
-        WAIT(0);
-        attempts++;
-    }
-    if (!invoke<BOOL>(0x98A4EB5D89A0C952, modelHash)) return;
-
-    Vector3 pos = invoke<Vector3>(0x3FEF770D40960D5A, veh, TRUE); // GET_ENTITY_COORDS
-    Object obj = invoke<Object>(0x9A294B2138ABB884, modelHash, pos.x, pos.y, pos.z + 2.0f, TRUE, TRUE, FALSE); // CREATE_OBJECT_NO_OFFSET
-    invoke<Void>(0xE532F5D78798DAAB, modelHash); // SET_MODEL_AS_NO_LONGER_NEEDED
-
-    if (!SafeDoesEntityExist(obj)) return;
-
-    invoke<Void>(0x1A9205C1B9EE827F, obj, FALSE, FALSE); // SET_ENTITY_COLLISION (disable so car never glitches)
-    invoke<Void>(0x3882114BDE571AD4, obj, TRUE);         // SET_ENTITY_INVINCIBLE
-
-    AttachedPart ap;
-    ap.handle = obj;
-    ap.partIndex = partIdx;
-    ap.customY = 0.0f;
-    ap.customZ = 0.0f;
-    ap.customPitch = 0.0f;
-
-    ReattachPart(veh, ap);
-    build->parts.push_back(ap);
-}
-
-void RemoveAllPartsFromVehicle(Vehicle veh) {
-    for (int i = (int)g_Builds.size() - 1; i >= 0; --i) {
-        if (g_Builds[i].veh == veh) {
-            for (auto& p : g_Builds[i].parts) {
-                SafeDeleteObject(&p.handle);
-            }
-            g_Builds.erase(g_Builds.begin() + i);
-            break;
-        }
-    }
-}
-
-void DrawMenuText(const char* text, float x, float y, float scale, int r, int g, int b, int a) {
-    invoke<Void>(0x66E0276CC5F6B9DA, 0); // SET_TEXT_FONT
+void DrawMenuText(const char* text, float x, float y, float scale, int r, int g, int b, int a, bool center = false) {
+    invoke<Void>(0x66E0276CC5F6B9DA, 0); // SET_TEXT_FONT (Chalet London)
     invoke<Void>(0x07C837F9A01C34C9, scale, scale); // SET_TEXT_SCALE
     invoke<Void>(0xBE6B23FFA53FB442, r, g, b, a); // SET_TEXT_COLOUR
-    invoke<Void>(0x2513DFB0FB8400FE); // SET_TEXT_OUTLINE
+    invoke<Void>(0xC02F4DBFB51D988B, center); // SET_TEXT_CENTRE
     invoke<Void>(0x25FBB336DF1804CB, "STRING"); // BEGIN_TEXT_COMMAND_DISPLAY_TEXT
     invoke<Void>(0x6C188BE134E074AA, text); // ADD_TEXT_COMPONENT_SUBSTRING_PLAYER_NAME
     invoke<Void>(0xCD015E5BB0D96A57, x, y); // END_TEXT_COMMAND_DISPLAY_TEXT
 }
 
-void DrawRectSafe(float x, float y, float w, float h, int r, int g, int b, int a) {
-    invoke<Void>(0x3A618A217E5154F0, x, y, w, h, r, g, b, a); // DRAW_RECT
+float GetDistance(Vector3 a, float x, float y, float z) {
+    float dx = a.x - x;
+    float dy = a.y - y;
+    float dz = a.z - z;
+    return sqrtf(dx * dx + dy * dy + dz * dz);
 }
 
-bool IsKeyJustPressed(int vk) {
-    static bool keyState[256] = { false };
-    bool down = (GetAsyncKeyState(vk) & 0x8000) != 0;
-    if (down && !keyState[vk]) {
-        keyState[vk] = true;
-        return true;
+// --- GARAGE DOOR LOGIC ---
+void HandleBennyGarageDoor(Ped playerPed, Vehicle veh) {
+    if (!invoke<BOOL>(0xD043E8E1, veh)) return; // DOES_ENTITY_EXIST
+
+    Vector3 pos = invoke<Vector3>(0x3FEF770D40960D5A, veh, true); // GET_ENTITY_COORDS
+    float distToDoor = GetDistance(pos, GARAGE_DOOR_X, GARAGE_DOOR_Y, GARAGE_DOOR_Z);
+
+    if (distToDoor < 14.0f) {
+        // Check if horn is pressed (Control 86 = INPUT_VEH_HORN)
+        if (invoke<BOOL>(0xE2587F8CBBD87B1D, 0, 86)) { // IS_CONTROL_PRESSED
+            // Register door in system and force open state (0 = unlocked/open)
+            invoke<Void>(0x9B12F9A24FABEDB0, BENNY_DOOR_HASH, GARAGE_DOOR_X, GARAGE_DOOR_Y, GARAGE_DOOR_Z, false, 0.0f, 0.0f, 0.0f); // ADD_DOOR_TO_SYSTEM
+            invoke<Void>(0x6BAB9442830C7F53, BENNY_DOOR_HASH, 0, false, false); // DOOR_SYSTEM_SET_DOOR_STATE (0 = Unlocked)
+            invoke<Void>(0xB6E6FBA95C7324AC, BENNY_DOOR_HASH, -1.0f, false, false); // DOOR_SYSTEM_SET_OPEN_RATIO
+        }
     }
-    if (!down) keyState[vk] = false;
-    return false;
 }
 
-void UpdateMenu(Vehicle veh) {
-    if (IsKeyJustPressed(VK_F7)) {
-        g_MenuOpen = !g_MenuOpen;
-        g_SubMode = 0;
+// --- BENNY'S MENU RENDERING & CONTROLS ---
+void ProcessBennysMenu(Vehicle veh) {
+    // Disable vehicle acceleration/braking/horn/exit while navigating menu
+    invoke<Void>(0xFE99B66D079CF6BC, 0, 71, true); // Accel
+    invoke<Void>(0xFE99B66D079CF6BC, 0, 72, true); // Brake
+    invoke<Void>(0xFE99B66D079CF6BC, 0, 86, true); // Horn
+    invoke<Void>(0xFE99B66D079CF6BC, 0, 75, true); // Exit vehicle
+
+    // Force ModKit 0 so all vehicles support modifications
+    if (invoke<int>(0x6325D1A044AE510D, veh) != 0) { // GET_VEHICLE_MOD_KIT
+        invoke<Void>(0x1F2AA07F00B3217A, veh, 0); // SET_VEHICLE_MOD_KIT
     }
 
-    if (!g_MenuOpen) return;
+    // Draw Header (Benny's Original Motor Works)
+    float menuX = 0.14f;
+    float headerY = 0.10f;
+    float width = 0.24f;
+    DrawRect(menuX, headerY, width, 0.075f, 140, 20, 20, 240); // Deep Benny's Red
+    DrawMenuText("BENNY'S ORIGINAL", menuX, headerY - 0.025f, 0.55f, 255, 255, 255, 255, true);
+    DrawMenuText("MOTOR WORKS", menuX, headerY + 0.005f, 0.35f, 230, 200, 120, 255, true);
 
-    if (!SafeDoesEntityExist(veh)) {
-        DrawRectSafe(0.16f, 0.12f, 0.28f, 0.06f, 15, 15, 20, 220);
-        DrawMenuText("~r~Enter any vehicle (Car, Bike, Truck) to customize", 0.03f, 0.105f, 0.35f, 255, 255, 255, 255);
-        return;
-    }
+    if (!inSubMenu) {
+        // Category List Navigation
+        int totalCats = (int)bennyCategories.size();
+        int maxVisible = 12;
+        int startIdx = (selectedIndex / maxVisible) * maxVisible;
+        int endIdx = (startIdx + maxVisible < totalCats) ? (startIdx + maxVisible) : totalCats;
 
-    int totalItems = (int)g_PartCatalog.size() + 1; // +1 for "Remove All Parts"
+        for (int i = startIdx; i < endIdx; i++) {
+            float itemY = 0.155f + ((i - startIdx) * 0.032f);
+            bool isSelected = (i == selectedIndex);
 
-    if (g_SubMode == 0) {
-        if (IsKeyJustPressed(VK_NUMPAD8) || IsKeyJustPressed(VK_UP)) {
-            g_SelectedIndex = (g_SelectedIndex - 1 + totalItems) % totalItems;
-        }
-        if (IsKeyJustPressed(VK_NUMPAD2) || IsKeyJustPressed(VK_DOWN)) {
-            g_SelectedIndex = (g_SelectedIndex + 1) % totalItems;
-        }
-        if (IsKeyJustPressed(VK_NUMPAD5) || IsKeyJustPressed(VK_RETURN)) {
-            if (g_SelectedIndex == (int)g_PartCatalog.size()) {
-                RemoveAllPartsFromVehicle(veh);
+            if (isSelected) {
+                DrawRect(menuX, itemY, width, 0.032f, 255, 255, 255, 235);
+                DrawMenuText(bennyCategories[i].name.c_str(), menuX - 0.11f, itemY - 0.012f, 0.34f, 0, 0, 0, 255, false);
             } else {
-                TogglePartOnVehicle(veh, g_SelectedIndex);
+                DrawRect(menuX, itemY, width, 0.032f, 15, 15, 15, 210);
+                DrawMenuText(bennyCategories[i].name.c_str(), menuX - 0.11f, itemY - 0.012f, 0.34f, 255, 255, 255, 255, false);
             }
         }
-        if (IsKeyJustPressed(VK_NUMPAD6) || IsKeyJustPressed(VK_RIGHT)) {
-            if (g_SelectedIndex < (int)g_PartCatalog.size()) {
-                g_SubMode = 1; // Enter fine-tuning mode for equipped part
-            }
+
+        // Controls: Up / Down / Select / Close
+        if (invoke<BOOL>(0x91AEF906BCA88877, 0, 172)) { // UP
+            selectedIndex = (selectedIndex - 1 + totalCats) % totalCats;
+            invoke<Void>(0x67C540AA08E4A6F5, -1, "NAV_UP_DOWN", "HUD_FRONTEND_DEFAULT_SOUNDSET", true);
         }
-        if (IsKeyJustPressed(VK_NUMPAD0) || IsKeyJustPressed(VK_BACK)) {
-            g_MenuOpen = false;
+        if (invoke<BOOL>(0x91AEF906BCA88877, 0, 173)) { // DOWN
+            selectedIndex = (selectedIndex + 1) % totalCats;
+            invoke<Void>(0x67C540AA08E4A6F5, -1, "NAV_UP_DOWN", "HUD_FRONTEND_DEFAULT_SOUNDSET", true);
+        }
+        if (invoke<BOOL>(0x91AEF906BCA88877, 0, 176)) { // ENTER / SELECT
+            currentCategory = selectedIndex;
+            if (bennyCategories[currentCategory].isWheelCategory) {
+                invoke<Void>(0x487EB21CC7295BA1, veh, bennyCategories[currentCategory].wheelType); // SET_VEHICLE_WHEEL_TYPE
+            }
+            int currentMod = invoke<int>(0x772960298DA26FDB, veh, bennyCategories[currentCategory].modType); // GET_VEHICLE_MOD
+            subSelectedIndex = currentMod + 1; // +1 because -1 is Stock
+            inSubMenu = true;
+            invoke<Void>(0x67C540AA08E4A6F5, -1, "SELECT", "HUD_FRONTEND_DEFAULT_SOUNDSET", true);
+        }
+        if (invoke<BOOL>(0x91AEF906BCA88877, 0, 177)) { // BACKSPACE / CLOSE
+            menuOpen = false;
+            invoke<Void>(0x67C540AA08E4A6F5, -1, "BACK", "HUD_FRONTEND_DEFAULT_SOUNDSET", true);
         }
     } else {
-        // Fine-tuning position (Numpad 4/6 = Forward/Back, Numpad 8/2 = Up/Down)
-        VehicleBuild* b = GetOrCreateBuild(veh);
-        AttachedPart* activePart = nullptr;
-        for (auto& p : b->parts) {
-            if (p.partIndex == g_SelectedIndex) {
-                activePart = &p;
-                break;
+        // Part Selection Sub-Menu
+        ModCategory cat = bennyCategories[currentCategory];
+        int numMods = invoke<int>(0xE38E9162A2500646, veh, cat.modType); // GET_NUM_VEHICLE_MODS
+        int totalOptions = numMods + 1; // Index 0 = Stock (-1), 1..numMods = Parts 0..numMods-1
+
+        int maxVisible = 12;
+        int startIdx = (subSelectedIndex / maxVisible) * maxVisible;
+        int endIdx = (startIdx + maxVisible < totalOptions) ? (startIdx + maxVisible) : totalOptions;
+
+        for (int i = startIdx; i < endIdx; i++) {
+            float itemY = 0.155f + ((i - startIdx) * 0.032f);
+            bool isSelected = (i == subSelectedIndex);
+
+            std::string label = (i == 0) ? "Stock / None" : (cat.name + " #" + std::to_string(i));
+
+            if (isSelected) {
+                DrawRect(menuX, itemY, width, 0.032f, 255, 255, 255, 235);
+                DrawMenuText(label.c_str(), menuX - 0.11f, itemY - 0.012f, 0.34f, 0, 0, 0, 255, false);
+            } else {
+                DrawRect(menuX, itemY, width, 0.032f, 15, 15, 15, 210);
+                DrawMenuText(label.c_str(), menuX - 0.11f, itemY - 0.012f, 0.34f, 255, 255, 255, 255, false);
             }
         }
 
-        if (!activePart || IsKeyJustPressed(VK_NUMPAD0) || IsKeyJustPressed(VK_BACK)) {
-            g_SubMode = 0;
-        } else {
-            bool moved = false;
-            if (IsKeyJustPressed(VK_NUMPAD8)) { activePart->customZ += 0.02f; moved = true; }
-            if (IsKeyJustPressed(VK_NUMPAD2)) { activePart->customZ -= 0.02f; moved = true; }
-            if (IsKeyJustPressed(VK_NUMPAD6)) { activePart->customY += 0.03f; moved = true; }
-            if (IsKeyJustPressed(VK_NUMPAD4)) { activePart->customY -= 0.03f; moved = true; }
-            if (moved) ReattachPart(veh, *activePart);
+        // Live Preview & Navigation
+        if (invoke<BOOL>(0x91AEF906BCA88877, 0, 172)) { // UP
+            subSelectedIndex = (subSelectedIndex - 1 + totalOptions) % totalOptions;
+            invoke<Void>(0x6AF0636DDEDCB6DD, veh, cat.modType, subSelectedIndex - 1, false); // SET_VEHICLE_MOD
+            invoke<Void>(0x67C540AA08E4A6F5, -1, "NAV_UP_DOWN", "HUD_FRONTEND_DEFAULT_SOUNDSET", true);
         }
-    }
-
-    // Draw UI Header
-    DrawRectSafe(0.16f, 0.08f, 0.28f, 0.05f, 20, 90, 180, 240);
-    DrawMenuText("UNIVERSAL CUSTOMS (18+ PARTS)", 0.03f, 0.065f, 0.42f, 255, 255, 255, 255);
-
-    VehicleBuild* currentBuild = GetOrCreateBuild(veh);
-    int windowStart = (g_SelectedIndex / 10) * 10;
-    int windowEnd = windowStart + 10;
-    if (windowEnd > totalItems) windowEnd = totalItems;
-
-    float yPos = 0.115f;
-    for (int i = windowStart; i < windowEnd; ++i) {
-        bool selected = (i == g_SelectedIndex);
-        DrawRectSafe(0.16f, yPos + 0.012f, 0.28f, 0.032f,
-            selected ? 230 : 15, selected ? 230 : 15, selected ? 230 : 20, 215);
-
-        int textR = selected ? 10 : 240;
-        int textG = selected ? 10 : 240;
-        int textB = selected ? 10 : 240;
-
-        if (i == (int)g_PartCatalog.size()) {
-            DrawMenuText("[REMOVE ALL CUSTOM PARTS]", 0.03f, yPos, 0.34f, selected ? 180 : 255, 60, 60, 255);
-        } else {
-            bool equipped = false;
-            for (const auto& p : currentBuild->parts) {
-                if (p.partIndex == i) { equipped = true; break; }
-            }
-            std::string label = std::string("[") + g_PartCatalog[i].category + "] " + g_PartCatalog[i].name + (equipped ? " [ON]" : "");
-            DrawMenuText(label.c_str(), 0.03f, yPos, 0.34f, textR, textG, textB, 255);
+        if (invoke<BOOL>(0x91AEF906BCA88877, 0, 173)) { // DOWN
+            subSelectedIndex = (subSelectedIndex + 1) % totalOptions;
+            invoke<Void>(0x6AF0636DDEDCB6DD, veh, cat.modType, subSelectedIndex - 1, false); // SET_VEHICLE_MOD
+            invoke<Void>(0x67C540AA08E4A6F5, -1, "NAV_UP_DOWN", "HUD_FRONTEND_DEFAULT_SOUNDSET", true);
         }
-        yPos += 0.034f;
-    }
-
-    // Footer instructions
-    DrawRectSafe(0.16f, yPos + 0.014f, 0.28f, 0.036f, 10, 10, 15, 230);
-    if (g_SubMode == 0) {
-        DrawMenuText("Num5: Equip/Remove | Num6: Adjust Fit | Num0: Close", 0.025f, yPos + 0.002f, 0.28f, 200, 220, 255, 255);
-    } else {
-        DrawMenuText("FIT MODE: Num8/2 Height | Num4/6 Length | Num0 Back", 0.025f, yPos + 0.002f, 0.28f, 120, 255, 140, 255);
+        if (invoke<BOOL>(0x91AEF906BCA88877, 0, 176)) { // ENTER (Apply & Return)
+            invoke<Void>(0x6AF0636DDEDCB6DD, veh, cat.modType, subSelectedIndex - 1, false);
+            invoke<Void>(0x67C540AA08E4A6F5, -1, "MOD_SHOPS_UPGRADE_BLIP", "HUD_FRONTEND_DEFAULT_SOUNDSET", true);
+            inSubMenu = false;
+        }
+        if (invoke<BOOL>(0x91AEF906BCA88877, 0, 177)) { // BACKSPACE
+            inSubMenu = false;
+            invoke<Void>(0x67C540AA08E4A6F5, -1, "BACK", "HUD_FRONTEND_DEFAULT_SOUNDSET", true);
+        }
     }
 }
 
+// --- MAIN SCRIPT LOOP ---
 void ScriptMain() {
-    srand(GetTickCount());
     while (true) {
         Ped playerPed = invoke<Ped>(0xD80958FC74E988A6); // PLAYER_PED_ID
-        Vehicle currentVeh = 0;
+        if (invoke<BOOL>(0xD043E8E1, playerPed) && invoke<BOOL>(0x997ABD671D25CA0B, playerPed, false)) { // IS_PED_IN_ANY_VEHICLE
+            Vehicle veh = invoke<Vehicle>(0x9A9112A0FE9A4713, playerPed, false); // GET_VEHICLE_PED_IS_IN
 
-        if (SafeDoesEntityExist(playerPed) && invoke<BOOL>(0x997ABD671D25CA0B, playerPed, FALSE)) { // IS_PED_IN_ANY_VEHICLE
-            currentVeh = invoke<Vehicle>(0x9A9112A0FE9A4713, playerPed, FALSE); // GET_VEHICLE_PED_IS_IN
+            // 1. Handle Garage Door Honk Trigger
+            HandleBennyGarageDoor(playerPed, veh);
+
+            // 2. Check if inside Benny's Garage bay
+            Vector3 pos = invoke<Vector3>(0x3FEF770D40960D5A, veh, true);
+            float distInside = GetDistance(pos, GARAGE_INSIDE_X, GARAGE_INSIDE_Y, GARAGE_INSIDE_Z);
+
+            if (distInside < 7.5f && !menuOpen) {
+                ShowHelpText("Press ~INPUT_CONTEXT~ or Honk to open ~r~Benny's Original Motor Works~s~.");
+                if (invoke<BOOL>(0x91AEF906BCA88877, 0, 51) || invoke<BOOL>(0x91AEF906BCA88877, 0, 86)) { // E (51) or Horn (86)
+                    menuOpen = true;
+                    inSubMenu = false;
+                    selectedIndex = 0;
+                    // Repair & clean vehicle on entry just like real Benny's
+                    invoke<Void>(0x115722B1B9C14C1C, veh); // SET_VEHICLE_FIXED
+                    invoke<Void>(0x79D3B596FE44EE8B, veh, 0.0f); // SET_VEHICLE_DIRT_LEVEL
+                }
+            }
+
+            // 3. Render Menu if Open
+            if (menuOpen) {
+                if (distInside > 10.0f) {
+                    menuOpen = false;
+                } else {
+                    ProcessBennysMenu(veh);
+                }
+            }
+        } else {
+            menuOpen = false;
         }
-
-        PruneInvalidBuilds();
-        UpdateMenu(currentVeh);
 
         WAIT(0);
     }
 }
 
-// Clean up all spawned props when script unloads or game exits
-void OnScriptExit() {
-    for (auto& b : g_Builds) {
-        for (auto& p : b.parts) {
-            SafeDeleteObject(&p.handle);
-        }
+BOOL APIENTRY DllMain(HMODULE hInstance, DWORD reason, LPVOID lpReserved) {
+    switch (reason) {
+        case DLL_PROCESS_ATTACH:
+            scriptRegister(hInstance, ScriptMain);
+            break;
+        case DLL_PROCESS_DETACH:
+            scriptUnregister(hInstance);
+            break;
     }
-    g_Builds.clear();
+    return TRUE;
 }
