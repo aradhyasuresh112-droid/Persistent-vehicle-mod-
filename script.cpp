@@ -6,6 +6,7 @@
 #include <vector>
 #include <string>
 #include <cmath>
+#include <fstream>
 
 // --- BENNY'S GARAGE COORDINATES ---
 const float GARAGE_DOOR_X = -205.68f;
@@ -20,7 +21,7 @@ const float GARAGE_INSIDE_Z = 30.89f;
 Blip bennyBlip = 0;
 bool mpMapLoaded = false;
 bool doorIsOpen = false;
-bool startupNotified = false;
+int bannerFrames = 0;
 
 bool menuOpen = false;
 int currentCategory = 0;
@@ -72,6 +73,15 @@ std::vector<ModCategory> bennyCategories = {
     {"Benny's Bespoke Wheels", 23, true, 9}
 };
 
+// --- DEBUG LOGGING ---
+void LogDebug(const char* msg) {
+    std::ofstream logFile("bennys_debug.txt", std::ios::app);
+    if (logFile.is_open()) {
+        logFile << msg << "\n";
+        logFile.close();
+    }
+}
+
 // --- HELPER FUNCTIONS ---
 void ShowNotification(const char* text) {
     invoke<Void>(0x202709F4C58A0424, "STRING"); // BEGIN_TEXT_COMMAND_THEFEED_POST
@@ -106,38 +116,46 @@ float GetDistance(Vector3 a, float x, float y, float z) {
     return sqrtf(dx * dx + dy * dy + dz * dz);
 }
 
-// --- CREATE OFFICIAL BENNY'S BLIP ---
+// --- CREATE OFFICIAL BENNY'S BLIP (WHITE RADAR_BENNYS ICON) ---
 void EnsureBennyBlip() {
     if (!invoke<BOOL>(0xA6DB27D19ECBB7DA, bennyBlip)) { // DOES_BLIP_EXIST
         bennyBlip = invoke<Blip>(0x5A039BB0BCA604B6, GARAGE_DOOR_X, GARAGE_DOOR_Y, GARAGE_DOOR_Z); // ADD_BLIP_FOR_COORD
-        invoke<Void>(0xDF735600A4696DAF, bennyBlip, 446);   // SET_BLIP_SPRITE (446 = Official Benny's Icon)
-        invoke<Void>(0x03D7FB09E75D6B7E, bennyBlip, 5);     // SET_BLIP_COLOUR (5 = Yellow)
+        invoke<Void>(0xDF735600A4696DAF, bennyBlip, 446);   // SET_BLIP_SPRITE (446 = radar_bennys)
+        invoke<Void>(0x03D7FB09E75D6B7E, bennyBlip, 0);     // SET_BLIP_COLOUR (0 = White / Authentic Benny's color)
+        invoke<Void>(0xD38744167B2FA257, bennyBlip, 1.0f);  // SET_BLIP_SCALE
+        invoke<Void>(0x9029B2F3DA924928, bennyBlip, 4);     // SET_BLIP_DISPLAY (4 = Main map & minimap)
         invoke<Void>(0xBE8BE4FE60E27B72, bennyBlip, false); // SET_BLIP_AS_SHORT_RANGE (false = always visible)
         invoke<Void>(0xF9113A30DE5C6670, "STRING");         // BEGIN_TEXT_COMMAND_SET_BLIP_NAME
         invoke<Void>(0x6C188BE134E074AA, "Benny's Original Motor Works");
         invoke<Void>(0xBC38B49BCB83BC9B, bennyBlip);        // END_TEXT_COMMAND_SET_BLIP_NAME
+        LogDebug("Official Benny's Blip (sprite 446, white) created.");
     }
 }
 
-// --- LOAD BENNY'S GRAFFITI, SIGNS & INTERIOR ---
+// --- LOAD FULL GTA ONLINE MAP & BENNY'S GRAFFITI/INTERIOR ---
 void LoadBennysMPWorld() {
-    // Enable GTA Online map group (loads Benny's exterior graffiti, signs, and shutter door)
+    LogDebug("Loading Full GTA Online MP Map for Benny's...");
+
+    // 1. Force full GTA Online map instance priority and load MP DLC maps (graffiti, signs, shutter door)
     invoke<Void>(0x9BAE5AD2508DF078, 1); // SET_INSTANCE_PRIORITY_MODE(1)
     invoke<Void>(0x0888C3502DBBEEF5);    // ON_ENTER_MP
 
-    // Swap Story Mode fake shell for real Benny's workshop interior
+    // 2. Swap Story Mode fake shell for real Benny's workshop interior
     invoke<Void>(0xEE6C5AD3ECE0A82D, "sp1_10_fake_interior");     // REMOVE_IPL
     invoke<Void>(0xEE6C5AD3ECE0A82D, "sp1_10_fake_interior_lod"); // REMOVE_IPL
     invoke<Void>(0x41B4893843BBDB74, "sp1_10_real_interior");     // REQUEST_IPL
     invoke<Void>(0x41B4893843BBDB74, "sp1_10_real_interior_lod"); // REQUEST_IPL
 
-    // Pin & refresh interior
+    // 3. Pin & refresh Benny's interior
     int interiorId = invoke<int>(0xB0F7F8663821D9C3, GARAGE_INSIDE_X, GARAGE_INSIDE_Y, GARAGE_INSIDE_Z); // GET_INTERIOR_AT_COORDS
     if (interiorId != 0) {
         invoke<Void>(0x2CA429C029CCF247, interiorId); // PIN_INTERIOR_IN_MEMORY
         invoke<Void>(0x41F37C3427C75AE0, interiorId); // REFRESH_INTERIOR
     }
+
     mpMapLoaded = true;
+    bannerFrames = 400;
+    LogDebug("Full MP Map and Benny's interior loaded.");
 }
 
 // --- SMOOTH HONK-TO-OPEN GARAGE DOOR ---
@@ -155,8 +173,7 @@ void HandleBennyGarageDoor(Vehicle veh) {
             ShowHelpText("Honk your horn (~INPUT_VEH_HORN~) to open ~y~Benny's Original Motor Works~s~.");
         }
 
-        // Trigger door open when honking (Control 86 = INPUT_VEH_HORN)
-        if (invoke<BOOL>(0xE2587F8CBBD87B1D, 0, 86)) { // IS_CONTROL_PRESSED
+        if (invoke<BOOL>(0xE2587F8CBBD87B1D, 0, 86)) { // IS_CONTROL_PRESSED (Horn)
             if (!doorIsOpen) {
                 doorIsOpen = true;
                 invoke<Void>(0x67C540AA08E4A6F5, -1, "Garage_Door_Open", "GTAO_Script_Doors_Fading_Screen_Sounds", true);
@@ -166,7 +183,6 @@ void HandleBennyGarageDoor(Vehicle veh) {
         doorIsOpen = false;
     }
 
-    // Smoothly slide the shutter door up or down
     if (invoke<BOOL>(0x7239B21A38F536BA, doorObj)) {
         invoke<Void>(0x428CA6DBD1094446, doorObj, true); // FREEZE_ENTITY_POSITION
         Vector3 doorPos = invoke<Vector3>(0x3FEF770D40960D5A, doorObj, true);
@@ -286,22 +302,29 @@ void ProcessBennysMenu(Vehicle veh) {
 
 // --- MAIN SCRIPT LOOP ---
 void ScriptMain() {
-    while (true) {
-        Ped playerPed = invoke<Ped>(0xD80958FC74E988A6); // PLAYER_PED_ID
+    LogDebug("ScriptMain started!");
 
-        // Only initialize once player ped actually exists in-world (no hanging loading-screen loop)
-        if (invoke<BOOL>(0x7239B21A38F536BA, playerPed)) {
+    while (true) {
+        Player playerId = invoke<Player>(0x4F8644AF03D0E0D6); // PLAYER_ID
+        Ped playerPed = invoke<Ped>(0xD80958FC74E988A6);     // PLAYER_PED_ID
+
+        // Wait until player actually has control in Story Mode (prevents loading screen from wiping MP map)
+        if (invoke<BOOL>(0x7239B21A38F536BA, playerPed) && invoke<BOOL>(0x49C32D60007AFA47, playerId)) { // IS_PLAYER_CONTROL_ON
             if (!mpMapLoaded) {
                 LoadBennysMPWorld();
-            }
-            EnsureBennyBlip();
-
-            if (!startupNotified) {
-                ShowNotification("~y~Benny's Original Motor Works~s~ loaded! Press ~b~F10~s~ anytime to reload Benny's.");
-                startupNotified = true;
+                EnsureBennyBlip();
+                ShowNotification("~y~Benny's Original Motor Works~s~ Online Map Loaded! Press ~b~F10~s~ to reload.");
+            } else {
+                EnsureBennyBlip();
             }
 
-            // Manual reload key (F10 = VK_F10 = 0x79) to force-reload Benny's graffiti, interior & blip
+            // Show on-screen confirmation banner for a few seconds
+            if (bannerFrames > 0) {
+                DrawMenuText("BENNY'S ONLINE MAP LOADED (F10 TO RELOAD)", 0.5f, 0.03f, 0.40f, 255, 220, 50, 255, true);
+                bannerFrames--;
+            }
+
+            // Manual reload key (F10 = VK_F10 = 0x79)
             if (GetAsyncKeyState(0x79) & 1) {
                 LoadBennysMPWorld();
                 EnsureBennyBlip();
