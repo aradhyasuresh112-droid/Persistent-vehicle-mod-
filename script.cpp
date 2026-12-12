@@ -18,8 +18,9 @@ const float GARAGE_INSIDE_Z = 30.89f;
 
 // --- STATE VARIABLES ---
 Blip bennyBlip = 0;
+bool mpMapLoaded = false;
 bool doorIsOpen = false;
-bool interiorLoaded = false;
+bool startupNotified = false;
 
 bool menuOpen = false;
 int currentCategory = 0;
@@ -89,7 +90,7 @@ void DrawRect(float x, float y, float width, float height, int r, int g, int b, 
 }
 
 void DrawMenuText(const char* text, float x, float y, float scale, int r, int g, int b, int a, bool center = false) {
-    invoke<Void>(0x66E0276CC5F6B9DA, 0); // SET_TEXT_FONT (Chalet London)
+    invoke<Void>(0x66E0276CC5F6B9DA, 0); // SET_TEXT_FONT
     invoke<Void>(0x07C837F9A01C34C9, scale, scale); // SET_TEXT_SCALE
     invoke<Void>(0xBE6B23FFA53FB442, r, g, b, a); // SET_TEXT_COLOUR
     invoke<Void>(0xC02F4DBFB51D988B, center); // SET_TEXT_CENTRE
@@ -105,86 +106,98 @@ float GetDistance(Vector3 a, float x, float y, float z) {
     return sqrtf(dx * dx + dy * dy + dz * dz);
 }
 
-// --- LOAD BENNY'S INTERIOR & BLIP ---
-void InitBennysMapAndBlip() {
-    if (!interiorLoaded) {
-        // Enable MP maps so Benny's Original Motor Works interior is loaded in Story Mode
-        invoke<Void>(0x0888C3502DBBEEF5); // ON_ENTER_MP
-        int interiorId = invoke<int>(0xB0F7F8663821D9C3, GARAGE_INSIDE_X, GARAGE_INSIDE_Y, GARAGE_INSIDE_Z); // GET_INTERIOR_AT_COORDS
-        if (interiorId != 0) {
-            invoke<Void>(0x2CA429C029CCF247, interiorId); // PIN_INTERIOR_IN_MEMORY
-            invoke<Void>(0x41F37C3427C75AE0, interiorId); // REFRESH_INTERIOR
-        }
-        interiorLoaded = true;
-    }
-
+// --- CREATE OFFICIAL BENNY'S BLIP ---
+void EnsureBennyBlip() {
     if (!invoke<BOOL>(0xA6DB27D19ECBB7DA, bennyBlip)) { // DOES_BLIP_EXIST
         bennyBlip = invoke<Blip>(0x5A039BB0BCA604B6, GARAGE_DOOR_X, GARAGE_DOOR_Y, GARAGE_DOOR_Z); // ADD_BLIP_FOR_COORD
-        invoke<Void>(0xDF735600A4696DAF, bennyBlip, 446); // SET_BLIP_SPRITE (446 = Benny's Original Motor Works)
-        invoke<Void>(0x03D7FB09E75D6B7E, bennyBlip, 5);   // SET_BLIP_COLOUR (5 = Yellow)
-        invoke<Void>(0xBE8BE4FE60E27B72, bennyBlip, true); // SET_BLIP_AS_SHORT_RANGE
-        invoke<Void>(0xF9113A30DE5C6670, "STRING"); // BEGIN_TEXT_COMMAND_SET_BLIP_NAME
-        invoke<Void>(0x6C188BE134E074AA, "Benny's Original Motor Works"); // ADD_TEXT_COMPONENT_SUBSTRING_PLAYER_NAME
-        invoke<Void>(0xBC38B49BCB83BC9B, bennyBlip); // END_TEXT_COMMAND_SET_BLIP_NAME
+        invoke<Void>(0xDF735600A4696DAF, bennyBlip, 446);   // SET_BLIP_SPRITE (446 = Official Benny's Icon)
+        invoke<Void>(0x03D7FB09E75D6B7E, bennyBlip, 5);     // SET_BLIP_COLOUR (5 = Yellow)
+        invoke<Void>(0xBE8BE4FE60E27B72, bennyBlip, false); // SET_BLIP_AS_SHORT_RANGE (false = always visible)
+        invoke<Void>(0xF9113A30DE5C6670, "STRING");         // BEGIN_TEXT_COMMAND_SET_BLIP_NAME
+        invoke<Void>(0x6C188BE134E074AA, "Benny's Original Motor Works");
+        invoke<Void>(0xBC38B49BCB83BC9B, bennyBlip);        // END_TEXT_COMMAND_SET_BLIP_NAME
     }
 }
 
-// --- GARAGE DOOR LOGIC ---
+// --- LOAD BENNY'S GRAFFITI, SIGNS & INTERIOR ---
+void LoadBennysMPWorld() {
+    // Enable GTA Online map group (loads Benny's exterior graffiti, signs, and shutter door)
+    invoke<Void>(0x9BAE5AD2508DF078, 1); // SET_INSTANCE_PRIORITY_MODE(1)
+    invoke<Void>(0x0888C3502DBBEEF5);    // ON_ENTER_MP
+
+    // Swap Story Mode fake shell for real Benny's workshop interior
+    invoke<Void>(0xEE6C5AD3ECE0A82D, "sp1_10_fake_interior");     // REMOVE_IPL
+    invoke<Void>(0xEE6C5AD3ECE0A82D, "sp1_10_fake_interior_lod"); // REMOVE_IPL
+    invoke<Void>(0x41B4893843BBDB74, "sp1_10_real_interior");     // REQUEST_IPL
+    invoke<Void>(0x41B4893843BBDB74, "sp1_10_real_interior_lod"); // REQUEST_IPL
+
+    // Pin & refresh interior
+    int interiorId = invoke<int>(0xB0F7F8663821D9C3, GARAGE_INSIDE_X, GARAGE_INSIDE_Y, GARAGE_INSIDE_Z); // GET_INTERIOR_AT_COORDS
+    if (interiorId != 0) {
+        invoke<Void>(0x2CA429C029CCF247, interiorId); // PIN_INTERIOR_IN_MEMORY
+        invoke<Void>(0x41F37C3427C75AE0, interiorId); // REFRESH_INTERIOR
+    }
+    mpMapLoaded = true;
+}
+
+// --- SMOOTH HONK-TO-OPEN GARAGE DOOR ---
 void HandleBennyGarageDoor(Vehicle veh) {
     if (!invoke<BOOL>(0x7239B21A38F536BA, veh)) return; // DOES_ENTITY_EXIST
 
     Vector3 pos = invoke<Vector3>(0x3FEF770D40960D5A, veh, true); // GET_ENTITY_COORDS
     float distToDoor = GetDistance(pos, GARAGE_DOOR_X, GARAGE_DOOR_Y, GARAGE_DOOR_Z);
 
-    if (distToDoor < 15.0f) {
+    Hash doorHash = invoke<Hash>(0xD24D37CC275948CC, "lr_prop_supermod_door_01"); // GET_HASH_KEY
+    Object doorObj = invoke<Object>(0xE143FA2249364369, GARAGE_DOOR_X, GARAGE_DOOR_Y, GARAGE_DOOR_Z, 18.0f, doorHash, false, false, false); // GET_CLOSEST_OBJECT_OF_TYPE
+
+    if (distToDoor < 16.0f) {
         if (!doorIsOpen) {
-            ShowHelpText("Honk your horn (~INPUT_VEH_HORN~) to open ~y~Benny's Garage~s~.");
+            ShowHelpText("Honk your horn (~INPUT_VEH_HORN~) to open ~y~Benny's Original Motor Works~s~.");
         }
 
-        // Check if horn is pressed (Control 86 = INPUT_VEH_HORN)
+        // Trigger door open when honking (Control 86 = INPUT_VEH_HORN)
         if (invoke<BOOL>(0xE2587F8CBBD87B1D, 0, 86)) { // IS_CONTROL_PRESSED
-            Hash doorHash = invoke<Hash>(0xD24D37CC275948CC, "lr_prop_supermod_door_01"); // GET_HASH_KEY
-            Object doorObj = invoke<Object>(0xE143FA2249364369, GARAGE_DOOR_X, GARAGE_DOOR_Y, GARAGE_DOOR_Z, 12.0f, doorHash, false, false, false); // GET_CLOSEST_OBJECT_OF_TYPE
-
-            if (invoke<BOOL>(0x7239B21A38F536BA, doorObj)) { // DOES_ENTITY_EXIST
-                invoke<Void>(0x428CA6DBD1094446, doorObj, true); // FREEZE_ENTITY_POSITION
-                Vector3 doorPos = invoke<Vector3>(0x3FEF770D40960D5A, doorObj, true);
-                if (doorPos.z < 34.5f) {
-                    // Slide shutter door upward out of the way
-                    invoke<Void>(0x239A3351AC1DA385, doorObj, doorPos.x, doorPos.y, 35.5f, false, false, false); // SET_ENTITY_COORDS_NO_OFFSET
-                    invoke<Void>(0x67C540AA08E4A6F5, -1, "Garage_Door_Open", "GTAO_Script_Doors_Fading_Screen_Sounds", true);
-                }
+            if (!doorIsOpen) {
                 doorIsOpen = true;
+                invoke<Void>(0x67C540AA08E4A6F5, -1, "Garage_Door_Open", "GTAO_Script_Doors_Fading_Screen_Sounds", true);
             }
         }
-    } else if (distToDoor > 35.0f) {
+    } else if (distToDoor > 30.0f) {
         doorIsOpen = false;
+    }
+
+    // Smoothly slide the shutter door up or down
+    if (invoke<BOOL>(0x7239B21A38F536BA, doorObj)) {
+        invoke<Void>(0x428CA6DBD1094446, doorObj, true); // FREEZE_ENTITY_POSITION
+        Vector3 doorPos = invoke<Vector3>(0x3FEF770D40960D5A, doorObj, true);
+
+        float targetZ = doorIsOpen ? 35.2f : 31.30f;
+        if (fabsf(doorPos.z - targetZ) > 0.05f) {
+            float step = (doorPos.z < targetZ) ? 0.06f : -0.06f;
+            invoke<Void>(0x239A3351AC1DA385, doorObj, doorPos.x, doorPos.y, doorPos.z + step, false, false, false); // SET_ENTITY_COORDS_NO_OFFSET
+        }
     }
 }
 
 // --- BENNY'S MENU RENDERING & CONTROLS ---
 void ProcessBennysMenu(Vehicle veh) {
-    // Disable vehicle acceleration/braking/horn/exit while navigating menu
     invoke<Void>(0xFE99B66D079CF6BC, 0, 71, true); // Accel
     invoke<Void>(0xFE99B66D079CF6BC, 0, 72, true); // Brake
     invoke<Void>(0xFE99B66D079CF6BC, 0, 86, true); // Horn
     invoke<Void>(0xFE99B66D079CF6BC, 0, 75, true); // Exit vehicle
 
-    // Force ModKit 0 so all vehicles support modifications
     if (invoke<int>(0x6325D1A044AE510D, veh) != 0) { // GET_VEHICLE_MOD_KIT
         invoke<Void>(0x1F2AA07F00B3217A, veh, 0); // SET_VEHICLE_MOD_KIT
     }
 
-    // Draw Header (Benny's Original Motor Works)
     float menuX = 0.14f;
     float headerY = 0.10f;
     float width = 0.24f;
-    DrawRect(menuX, headerY, width, 0.075f, 140, 20, 20, 240); // Deep Benny's Red
+    DrawRect(menuX, headerY, width, 0.075f, 140, 20, 20, 240);
     DrawMenuText("BENNY'S ORIGINAL", menuX, headerY - 0.025f, 0.55f, 255, 255, 255, 255, true);
     DrawMenuText("MOTOR WORKS", menuX, headerY + 0.005f, 0.35f, 230, 200, 120, 255, true);
 
     if (!inSubMenu) {
-        // Category List Navigation
         int totalCats = (int)bennyCategories.size();
         int maxVisible = 12;
         int startIdx = (selectedIndex / maxVisible) * maxVisible;
@@ -203,7 +216,6 @@ void ProcessBennysMenu(Vehicle veh) {
             }
         }
 
-        // Controls: Up / Down / Select / Close
         if (invoke<BOOL>(0x91AEF906BCA88877, 0, 172)) { // UP
             selectedIndex = (selectedIndex - 1 + totalCats) % totalCats;
             invoke<Void>(0x67C540AA08E4A6F5, -1, "NAV_UP_DOWN", "HUD_FRONTEND_DEFAULT_SOUNDSET", true);
@@ -212,25 +224,24 @@ void ProcessBennysMenu(Vehicle veh) {
             selectedIndex = (selectedIndex + 1) % totalCats;
             invoke<Void>(0x67C540AA08E4A6F5, -1, "NAV_UP_DOWN", "HUD_FRONTEND_DEFAULT_SOUNDSET", true);
         }
-        if (invoke<BOOL>(0x91AEF906BCA88877, 0, 176)) { // ENTER / SELECT
+        if (invoke<BOOL>(0x91AEF906BCA88877, 0, 176)) { // ENTER
             currentCategory = selectedIndex;
             if (bennyCategories[currentCategory].isWheelCategory) {
                 invoke<Void>(0x487EB21CC7295BA1, veh, bennyCategories[currentCategory].wheelType); // SET_VEHICLE_WHEEL_TYPE
             }
             int currentMod = invoke<int>(0x772960298DA26FDB, veh, bennyCategories[currentCategory].modType); // GET_VEHICLE_MOD
-            subSelectedIndex = currentMod + 1; // +1 because -1 is Stock
+            subSelectedIndex = currentMod + 1;
             inSubMenu = true;
             invoke<Void>(0x67C540AA08E4A6F5, -1, "SELECT", "HUD_FRONTEND_DEFAULT_SOUNDSET", true);
         }
-        if (invoke<BOOL>(0x91AEF906BCA88877, 0, 177)) { // BACKSPACE / CLOSE
+        if (invoke<BOOL>(0x91AEF906BCA88877, 0, 177)) { // BACKSPACE
             menuOpen = false;
             invoke<Void>(0x67C540AA08E4A6F5, -1, "BACK", "HUD_FRONTEND_DEFAULT_SOUNDSET", true);
         }
     } else {
-        // Part Selection Sub-Menu
         ModCategory cat = bennyCategories[currentCategory];
         int numMods = invoke<int>(0xE38E9162A2500646, veh, cat.modType); // GET_NUM_VEHICLE_MODS
-        int totalOptions = numMods + 1; // Index 0 = Stock (-1), 1..numMods = Parts 0..numMods-1
+        int totalOptions = numMods + 1;
 
         int maxVisible = 12;
         int startIdx = (subSelectedIndex / maxVisible) * maxVisible;
@@ -251,7 +262,6 @@ void ProcessBennysMenu(Vehicle veh) {
             }
         }
 
-        // Live Preview & Navigation
         if (invoke<BOOL>(0x91AEF906BCA88877, 0, 172)) { // UP
             subSelectedIndex = (subSelectedIndex - 1 + totalOptions) % totalOptions;
             invoke<Void>(0x6AF0636DDEDCB6DD, veh, cat.modType, subSelectedIndex - 1, false); // SET_VEHICLE_MOD
@@ -262,7 +272,7 @@ void ProcessBennysMenu(Vehicle veh) {
             invoke<Void>(0x6AF0636DDEDCB6DD, veh, cat.modType, subSelectedIndex - 1, false); // SET_VEHICLE_MOD
             invoke<Void>(0x67C540AA08E4A6F5, -1, "NAV_UP_DOWN", "HUD_FRONTEND_DEFAULT_SOUNDSET", true);
         }
-        if (invoke<BOOL>(0x91AEF906BCA88877, 0, 176)) { // ENTER (Apply & Return)
+        if (invoke<BOOL>(0x91AEF906BCA88877, 0, 176)) { // ENTER
             invoke<Void>(0x6AF0636DDEDCB6DD, veh, cat.modType, subSelectedIndex - 1, false);
             invoke<Void>(0x67C540AA08E4A6F5, -1, "MOD_SHOPS_UPGRADE_BLIP", "HUD_FRONTEND_DEFAULT_SOUNDSET", true);
             inSubMenu = false;
@@ -276,55 +286,61 @@ void ProcessBennysMenu(Vehicle veh) {
 
 // --- MAIN SCRIPT LOOP ---
 void ScriptMain() {
-    // Wait briefly for game world to initialize
-    WAIT(2000);
-    InitBennysMapAndBlip();
-    ShowNotification("~y~Benny's Original Motor Works~s~ loaded! Check your map in Strawberry.");
-
     while (true) {
-        // Keep blip active if game reloads
-        if (!invoke<BOOL>(0xA6DB27D19ECBB7DA, bennyBlip)) {
-            InitBennysMapAndBlip();
-        }
-
         Ped playerPed = invoke<Ped>(0xD80958FC74E988A6); // PLAYER_PED_ID
-        if (invoke<BOOL>(0x7239B21A38F536BA, playerPed) && invoke<BOOL>(0x997ABD671D25CA0B, playerPed, false)) { // IS_PED_IN_ANY_VEHICLE
-            Vehicle veh = invoke<Vehicle>(0x9A9112A0FE9A4713, playerPed, false); // GET_VEHICLE_PED_IS_IN
 
-            // 1. Handle Garage Door Honk Trigger
-            HandleBennyGarageDoor(veh);
+        // Only initialize once player ped actually exists in-world (no hanging loading-screen loop)
+        if (invoke<BOOL>(0x7239B21A38F536BA, playerPed)) {
+            if (!mpMapLoaded) {
+                LoadBennysMPWorld();
+            }
+            EnsureBennyBlip();
 
-            // 2. Check if inside Benny's Garage bay
-            Vector3 pos = invoke<Vector3>(0x3FEF770D40960D5A, veh, true);
-            float distInside = GetDistance(pos, GARAGE_INSIDE_X, GARAGE_INSIDE_Y, GARAGE_INSIDE_Z);
-
-            // Draw a visible yellow marker inside the bay when near
-            if (distInside < 30.0f && !menuOpen) {
-                invoke<Void>(0x28477EC23D892089, 1, GARAGE_INSIDE_X, GARAGE_INSIDE_Y, GARAGE_INSIDE_Z - 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 3.0f, 3.0f, 1.0f, 255, 200, 0, 150, false, false, 2, false, nullptr, nullptr, false); // DRAW_MARKER
+            if (!startupNotified) {
+                ShowNotification("~y~Benny's Original Motor Works~s~ loaded! Press ~b~F10~s~ anytime to reload Benny's.");
+                startupNotified = true;
             }
 
-            if (distInside < 7.5f && !menuOpen) {
-                ShowHelpText("Press ~INPUT_CONTEXT~ or Honk to open ~r~Benny's Original Motor Works~s~.");
-                if (invoke<BOOL>(0x91AEF906BCA88877, 0, 51) || invoke<BOOL>(0x91AEF906BCA88877, 0, 86)) { // E (51) or Horn (86)
-                    menuOpen = true;
-                    inSubMenu = false;
-                    selectedIndex = 0;
-                    // Repair & clean vehicle on entry just like real Benny's
-                    invoke<Void>(0x115722B1B9C14C1C, veh); // SET_VEHICLE_FIXED
-                    invoke<Void>(0x79D3B596FE44EE8B, veh, 0.0f); // SET_VEHICLE_DIRT_LEVEL
+            // Manual reload key (F10 = VK_F10 = 0x79) to force-reload Benny's graffiti, interior & blip
+            if (GetAsyncKeyState(0x79) & 1) {
+                LoadBennysMPWorld();
+                EnsureBennyBlip();
+                ShowNotification("~y~Benny's Original Motor Works~s~ reloaded!");
+            }
+
+            if (invoke<BOOL>(0x997ABD671D25CA0B, playerPed, false)) { // IS_PED_IN_ANY_VEHICLE
+                Vehicle veh = invoke<Vehicle>(0x9A9112A0FE9A4713, playerPed, false); // GET_VEHICLE_PED_IS_IN
+
+                HandleBennyGarageDoor(veh);
+
+                Vector3 pos = invoke<Vector3>(0x3FEF770D40960D5A, veh, true);
+                float distInside = GetDistance(pos, GARAGE_INSIDE_X, GARAGE_INSIDE_Y, GARAGE_INSIDE_Z);
+
+                if (distInside < 30.0f && !menuOpen) {
+                    invoke<Void>(0x28477EC23D892089, 1, GARAGE_INSIDE_X, GARAGE_INSIDE_Y, GARAGE_INSIDE_Z - 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 3.0f, 3.0f, 1.0f, 255, 200, 0, 150, false, false, 2, false, nullptr, nullptr, false); // DRAW_MARKER
                 }
-            }
 
-            // 3. Render Menu if Open
-            if (menuOpen) {
-                if (distInside > 10.0f) {
-                    menuOpen = false;
-                } else {
-                    ProcessBennysMenu(veh);
+                if (distInside < 7.5f && !menuOpen) {
+                    ShowHelpText("Press ~INPUT_CONTEXT~ or Honk to open ~r~Benny's Original Motor Works~s~.");
+                    if (invoke<BOOL>(0x91AEF906BCA88877, 0, 51) || invoke<BOOL>(0x91AEF906BCA88877, 0, 86)) {
+                        menuOpen = true;
+                        inSubMenu = false;
+                        selectedIndex = 0;
+                        invoke<Void>(0x115722B1B9C14C1C, veh); // SET_VEHICLE_FIXED
+                        invoke<Void>(0x79D3B596FE44EE8B, veh, 0.0f); // SET_VEHICLE_DIRT_LEVEL
+                    }
                 }
+
+                if (menuOpen) {
+                    if (distInside > 10.0f) {
+                        menuOpen = false;
+                    } else {
+                        ProcessBennysMenu(veh);
+                    }
+                }
+            } else {
+                menuOpen = false;
             }
-        } else {
-            menuOpen = false;
         }
 
         WAIT(0);
