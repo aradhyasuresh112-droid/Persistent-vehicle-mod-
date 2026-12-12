@@ -1,3 +1,4 @@
+#define NOMINMAX
 #include "script.h"
 #include "main.h"
 #include "natives.h"
@@ -10,6 +11,17 @@
 #include <map>
 #include <cmath>
 #include <algorithm>
+
+// ============================================================================
+// SAFE VECTOR HELPER (Fixes C2397 ScriptHookV Vector3 DWORD padding error)
+// ============================================================================
+static inline Vector3 MakeVec3(float x, float y, float z) {
+    Vector3 v{};
+    v.x = x;
+    v.y = y;
+    v.z = z;
+    return v;
+}
 
 // ============================================================================
 // 64-BIT NATIVE WRAPPERS (Ensures compatibility across all ScriptHookV SDKs)
@@ -141,11 +153,11 @@ namespace N {
 // ============================================================================
 // CONSTANTS & BENNY'S DATA
 // ============================================================================
-static const Vector3 DOOR_TRIGGER   = { -205.68f, -1310.00f, 31.29f };
-static const Vector3 SHOP_ENTER_POS = { -205.68f, -1313.50f, 31.29f };
-static const Vector3 WORKSHOP_POS   = { -211.798f, -1324.292f, 30.8904f };
-static const Vector3 SHOP_EXIT_POS  = { -205.68f, -1302.50f, 31.29f };
-static const Vector3 DOOR_OBJ_POS   = { -205.68f, -1310.68f, 30.29f };
+static const Vector3 DOOR_TRIGGER   = MakeVec3(-205.68f, -1310.00f, 31.29f);
+static const Vector3 SHOP_ENTER_POS = MakeVec3(-205.68f, -1313.50f, 31.29f);
+static const Vector3 WORKSHOP_POS   = MakeVec3(-211.798f, -1324.292f, 30.8904f);
+static const Vector3 SHOP_EXIT_POS  = MakeVec3(-205.68f, -1302.50f, 31.29f);
+static const Vector3 DOOR_OBJ_POS   = MakeVec3(-205.68f, -1310.68f, 30.29f);
 
 // Real Benny's Base -> Custom Vehicle Conversions
 static const std::map<std::string, std::string> BENNYS_UPGRADES = {
@@ -305,39 +317,39 @@ static void SetPreviewCamera(int mode) {
     }
 
     Vector3 v = WORKSHOP_POS;
-    Vector3 camPos = { v.x - 3.6f, v.y + 3.2f, v.z + 1.1f };
-    Vector3 lookAt = { v.x, v.y, v.z + 0.2f };
+    Vector3 camPos = MakeVec3(v.x - 3.6f, v.y + 3.2f, v.z + 1.1f);
+    Vector3 lookAt = MakeVec3(v.x, v.y, v.z + 0.2f);
 
     // Auto-open doors/hood/trunk for interactive previews
     if (!g_doorsOpen) N::SetVehicleDoorsShut(g_shopVeh, FALSE);
 
     switch (mode) {
     case 1: // Front
-        camPos = { v.x - 1.2f, v.y + 4.0f, v.z + 0.8f };
-        lookAt = { v.x, v.y + 1.5f, v.z + 0.1f };
+        camPos = MakeVec3(v.x - 1.2f, v.y + 4.0f, v.z + 0.8f);
+        lookAt = MakeVec3(v.x, v.y + 1.5f, v.z + 0.1f);
         break;
     case 2: // Rear
-        camPos = { v.x + 1.5f, v.y - 4.2f, v.z + 0.9f };
-        lookAt = { v.x, v.y - 1.5f, v.z + 0.1f };
+        camPos = MakeVec3(v.x + 1.5f, v.y - 4.2f, v.z + 0.9f);
+        lookAt = MakeVec3(v.x, v.y - 1.5f, v.z + 0.1f);
         break;
     case 3: // Wheels
-        camPos = { v.x - 3.0f, v.y + 0.5f, v.z + 0.35f };
-        lookAt = { v.x - 0.8f, v.y + 0.8f, v.z - 0.1f };
+        camPos = MakeVec3(v.x - 3.0f, v.y + 0.5f, v.z + 0.35f);
+        lookAt = MakeVec3(v.x - 0.8f, v.y + 0.8f, v.z - 0.1f);
         break;
     case 4: // Interior
         N::SetVehicleDoorOpen(g_shopVeh, 0, FALSE, FALSE);
-        camPos = { v.x - 1.6f, v.y - 0.6f, v.z + 0.95f };
-        lookAt = { v.x + 0.2f, v.y + 0.4f, v.z + 0.35f };
+        camPos = MakeVec3(v.x - 1.6f, v.y - 0.6f, v.z + 0.95f);
+        lookAt = MakeVec3(v.x + 0.2f, v.y + 0.4f, v.z + 0.35f);
         break;
     case 5: // Engine Bay
         N::SetVehicleDoorOpen(g_shopVeh, 4, FALSE, FALSE);
-        camPos = { v.x - 1.4f, v.y + 3.2f, v.z + 1.45f };
-        lookAt = { v.x, v.y + 1.4f, v.z + 0.3f };
+        camPos = MakeVec3(v.x - 1.4f, v.y + 3.2f, v.z + 1.45f);
+        lookAt = MakeVec3(v.x, v.y + 1.4f, v.z + 0.3f);
         break;
     case 6: // Trunk / Audio
         N::SetVehicleDoorOpen(g_shopVeh, 5, FALSE, FALSE);
-        camPos = { v.x + 0.8f, v.y - 3.6f, v.z + 1.35f };
-        lookAt = { v.x, v.y - 1.6f, v.z + 0.35f };
+        camPos = MakeVec3(v.x + 0.8f, v.y - 3.6f, v.z + 1.35f);
+        lookAt = MakeVec3(v.x, v.y - 1.6f, v.z + 0.35f);
         break;
     default: // Exterior 3/4
         break;
@@ -487,7 +499,7 @@ static void DrawMenuUI(const std::string& title, const std::vector<std::string>&
     int total = (int)items.size();
     int start = 0;
     if (selected >= maxVisible) start = selected - maxVisible + 1;
-    int end = std::min(total, start + maxVisible);
+    int end = (std::min)(total, start + maxVisible);
 
     for (int i = start; i < end; ++i) {
         int row = i - start;
