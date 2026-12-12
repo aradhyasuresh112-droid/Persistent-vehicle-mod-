@@ -7,7 +7,7 @@
 #include <string>
 #include <cmath>
 
-// --- BENNY'S GARAGE COORDINATES & DOOR HASH ---
+// --- BENNY'S GARAGE COORDINATES ---
 const float GARAGE_DOOR_X = -205.68f;
 const float GARAGE_DOOR_Y = -1310.68f;
 const float GARAGE_DOOR_Z = 31.30f;
@@ -16,9 +16,11 @@ const float GARAGE_INSIDE_X = -211.86f;
 const float GARAGE_INSIDE_Y = -1324.16f;
 const float GARAGE_INSIDE_Z = 30.89f;
 
-const Hash BENNY_DOOR_HASH = 0x58B3420E; // lr_prop_supermod_door_01
+// --- STATE VARIABLES ---
+Blip bennyBlip = 0;
+bool doorIsOpen = false;
+bool interiorLoaded = false;
 
-// --- MENU STATE VARIABLES ---
 bool menuOpen = false;
 int currentCategory = 0;
 int selectedIndex = 0;
@@ -70,6 +72,12 @@ std::vector<ModCategory> bennyCategories = {
 };
 
 // --- HELPER FUNCTIONS ---
+void ShowNotification(const char* text) {
+    invoke<Void>(0x202709F4C58A0424, "STRING"); // BEGIN_TEXT_COMMAND_THEFEED_POST
+    invoke<Void>(0x6C188BE134E074AA, text);     // ADD_TEXT_COMPONENT_SUBSTRING_PLAYER_NAME
+    invoke<int>(0x2ED7843F8F801023, false, true); // END_TEXT_COMMAND_THEFEED_POST_TICKER
+}
+
 void ShowHelpText(const char* text) {
     invoke<Void>(0x8509B634FBE7DA11, "STRING"); // BEGIN_TEXT_COMMAND_DISPLAY_HELP
     invoke<Void>(0x6C188BE134E074AA, text);     // ADD_TEXT_COMPONENT_SUBSTRING_PLAYER_NAME
@@ -97,21 +105,60 @@ float GetDistance(Vector3 a, float x, float y, float z) {
     return sqrtf(dx * dx + dy * dy + dz * dz);
 }
 
+// --- LOAD BENNY'S INTERIOR & BLIP ---
+void InitBennysMapAndBlip() {
+    if (!interiorLoaded) {
+        // Enable MP maps so Benny's Original Motor Works interior is loaded in Story Mode
+        invoke<Void>(0x0888C3502DBBEEF5); // ON_ENTER_MP
+        int interiorId = invoke<int>(0xB0F7F8663821D9C3, GARAGE_INSIDE_X, GARAGE_INSIDE_Y, GARAGE_INSIDE_Z); // GET_INTERIOR_AT_COORDS
+        if (interiorId != 0) {
+            invoke<Void>(0x2CA429C029CCF247, interiorId); // PIN_INTERIOR_IN_MEMORY
+            invoke<Void>(0x41F37C3427C75AE0, interiorId); // REFRESH_INTERIOR
+        }
+        interiorLoaded = true;
+    }
+
+    if (!invoke<BOOL>(0xA6DB27D19ECBB7DA, bennyBlip)) { // DOES_BLIP_EXIST
+        bennyBlip = invoke<Blip>(0x5A039BB0BCA604B6, GARAGE_DOOR_X, GARAGE_DOOR_Y, GARAGE_DOOR_Z); // ADD_BLIP_FOR_COORD
+        invoke<Void>(0xDF735600A4696DAF, bennyBlip, 446); // SET_BLIP_SPRITE (446 = Benny's Original Motor Works)
+        invoke<Void>(0x03D7FB09E75D6B7E, bennyBlip, 5);   // SET_BLIP_COLOUR (5 = Yellow)
+        invoke<Void>(0xBE8BE4FE60E27B72, bennyBlip, true); // SET_BLIP_AS_SHORT_RANGE
+        invoke<Void>(0xF9113A30DE5C6670, "STRING"); // BEGIN_TEXT_COMMAND_SET_BLIP_NAME
+        invoke<Void>(0x6C188BE134E074AA, "Benny's Original Motor Works"); // ADD_TEXT_COMPONENT_SUBSTRING_PLAYER_NAME
+        invoke<Void>(0xBC38B49BCB83BC9B, bennyBlip); // END_TEXT_COMMAND_SET_BLIP_NAME
+    }
+}
+
 // --- GARAGE DOOR LOGIC ---
-void HandleBennyGarageDoor(Ped playerPed, Vehicle veh) {
+void HandleBennyGarageDoor(Vehicle veh) {
     if (!invoke<BOOL>(0x7239B21A38F536BA, veh)) return; // DOES_ENTITY_EXIST
 
     Vector3 pos = invoke<Vector3>(0x3FEF770D40960D5A, veh, true); // GET_ENTITY_COORDS
     float distToDoor = GetDistance(pos, GARAGE_DOOR_X, GARAGE_DOOR_Y, GARAGE_DOOR_Z);
 
-    if (distToDoor < 14.0f) {
+    if (distToDoor < 15.0f) {
+        if (!doorIsOpen) {
+            ShowHelpText("Honk your horn (~INPUT_VEH_HORN~) to open ~y~Benny's Garage~s~.");
+        }
+
         // Check if horn is pressed (Control 86 = INPUT_VEH_HORN)
         if (invoke<BOOL>(0xE2587F8CBBD87B1D, 0, 86)) { // IS_CONTROL_PRESSED
-            // Register door in system and force open state (0 = unlocked/open)
-            invoke<Void>(0x9B12F9A24FABEDB0, BENNY_DOOR_HASH, GARAGE_DOOR_X, GARAGE_DOOR_Y, GARAGE_DOOR_Z, false, 0.0f, 0.0f, 0.0f); // ADD_DOOR_TO_SYSTEM
-            invoke<Void>(0x6BAB9442830C7F53, BENNY_DOOR_HASH, 0, false, false); // DOOR_SYSTEM_SET_DOOR_STATE (0 = Unlocked)
-            invoke<Void>(0xB6E6FBA95C7324AC, BENNY_DOOR_HASH, -1.0f, false, false); // DOOR_SYSTEM_SET_OPEN_RATIO
+            Hash doorHash = invoke<Hash>(0xD24D37CC275948CC, "lr_prop_supermod_door_01"); // GET_HASH_KEY
+            Object doorObj = invoke<Object>(0xE143FA2249364369, GARAGE_DOOR_X, GARAGE_DOOR_Y, GARAGE_DOOR_Z, 12.0f, doorHash, false, false, false); // GET_CLOSEST_OBJECT_OF_TYPE
+
+            if (invoke<BOOL>(0x7239B21A38F536BA, doorObj)) { // DOES_ENTITY_EXIST
+                invoke<Void>(0x428CA6DBD1094446, doorObj, true); // FREEZE_ENTITY_POSITION
+                Vector3 doorPos = invoke<Vector3>(0x3FEF770D40960D5A, doorObj, true);
+                if (doorPos.z < 34.5f) {
+                    // Slide shutter door upward out of the way
+                    invoke<Void>(0x239A3351AC1DA385, doorObj, doorPos.x, doorPos.y, 35.5f, false, false, false); // SET_ENTITY_COORDS_NO_OFFSET
+                    invoke<Void>(0x67C540AA08E4A6F5, -1, "Garage_Door_Open", "GTAO_Script_Doors_Fading_Screen_Sounds", true);
+                }
+                doorIsOpen = true;
+            }
         }
+    } else if (distToDoor > 35.0f) {
+        doorIsOpen = false;
     }
 }
 
@@ -229,17 +276,32 @@ void ProcessBennysMenu(Vehicle veh) {
 
 // --- MAIN SCRIPT LOOP ---
 void ScriptMain() {
+    // Wait briefly for game world to initialize
+    WAIT(2000);
+    InitBennysMapAndBlip();
+    ShowNotification("~y~Benny's Original Motor Works~s~ loaded! Check your map in Strawberry.");
+
     while (true) {
+        // Keep blip active if game reloads
+        if (!invoke<BOOL>(0xA6DB27D19ECBB7DA, bennyBlip)) {
+            InitBennysMapAndBlip();
+        }
+
         Ped playerPed = invoke<Ped>(0xD80958FC74E988A6); // PLAYER_PED_ID
         if (invoke<BOOL>(0x7239B21A38F536BA, playerPed) && invoke<BOOL>(0x997ABD671D25CA0B, playerPed, false)) { // IS_PED_IN_ANY_VEHICLE
             Vehicle veh = invoke<Vehicle>(0x9A9112A0FE9A4713, playerPed, false); // GET_VEHICLE_PED_IS_IN
 
             // 1. Handle Garage Door Honk Trigger
-            HandleBennyGarageDoor(playerPed, veh);
+            HandleBennyGarageDoor(veh);
 
             // 2. Check if inside Benny's Garage bay
             Vector3 pos = invoke<Vector3>(0x3FEF770D40960D5A, veh, true);
             float distInside = GetDistance(pos, GARAGE_INSIDE_X, GARAGE_INSIDE_Y, GARAGE_INSIDE_Z);
+
+            // Draw a visible yellow marker inside the bay when near
+            if (distInside < 30.0f && !menuOpen) {
+                invoke<Void>(0x28477EC23D892089, 1, GARAGE_INSIDE_X, GARAGE_INSIDE_Y, GARAGE_INSIDE_Z - 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 3.0f, 3.0f, 1.0f, 255, 200, 0, 150, false, false, 2, false, nullptr, nullptr, false); // DRAW_MARKER
+            }
 
             if (distInside < 7.5f && !menuOpen) {
                 ShowHelpText("Press ~INPUT_CONTEXT~ or Honk to open ~r~Benny's Original Motor Works~s~.");
