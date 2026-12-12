@@ -1,7 +1,8 @@
-#include "inc\main.h"
-#include "inc\natives.h"
-#include "inc\types.h"
-#include "inc\enums.h"
+#include "main.h"
+#include "natives.h"
+#include "types.h"
+#include "enums.h"
+#include "nativeCaller.h"
 #include <vector>
 #include <string>
 #include <cmath>
@@ -98,7 +99,7 @@ float GetDistance(Vector3 a, float x, float y, float z) {
 
 // --- GARAGE DOOR LOGIC ---
 void HandleBennyGarageDoor(Ped playerPed, Vehicle veh) {
-    if (!invoke<BOOL>(0xD043E8E1, veh)) return; // DOES_ENTITY_EXIST
+    if (!invoke<BOOL>(0x7239B21A38F536BA, veh)) return; // DOES_ENTITY_EXIST
 
     Vector3 pos = invoke<Vector3>(0x3FEF770D40960D5A, veh, true); // GET_ENTITY_COORDS
     float distToDoor = GetDistance(pos, GARAGE_DOOR_X, GARAGE_DOOR_Y, GARAGE_DOOR_Z);
@@ -230,7 +231,7 @@ void ProcessBennysMenu(Vehicle veh) {
 void ScriptMain() {
     while (true) {
         Ped playerPed = invoke<Ped>(0xD80958FC74E988A6); // PLAYER_PED_ID
-        if (invoke<BOOL>(0xD043E8E1, playerPed) && invoke<BOOL>(0x997ABD671D25CA0B, playerPed, false)) { // IS_PED_IN_ANY_VEHICLE
+        if (invoke<BOOL>(0x7239B21A38F536BA, playerPed) && invoke<BOOL>(0x997ABD671D25CA0B, playerPed, false)) { // IS_PED_IN_ANY_VEHICLE
             Vehicle veh = invoke<Vehicle>(0x9A9112A0FE9A4713, playerPed, false); // GET_VEHICLE_PED_IS_IN
 
             // 1. Handle Garage Door Honk Trigger
@@ -266,16 +267,4 @@ void ScriptMain() {
 
         WAIT(0);
     }
-}
-
-BOOL APIENTRY DllMain(HMODULE hInstance, DWORD reason, LPVOID lpReserved) {
-    switch (reason) {
-        case DLL_PROCESS_ATTACH:
-            scriptRegister(hInstance, ScriptMain);
-            break;
-        case DLL_PROCESS_DETACH:
-            scriptUnregister(hInstance);
-            break;
-    }
-    return TRUE;
 }
