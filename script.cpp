@@ -23,7 +23,6 @@ namespace N
         return invoke<BOOL>(0x5E9564D8246B909AULL, p);
     }
 
-    // Native Scaleform Movie functions (handles widescreen aspect ratio & real artwork layout)
     inline int RequestScaleformMovie(const char* name) {
         return invoke<int>(0x11FE353CF9733E6FULL, name);
     }
@@ -37,7 +36,6 @@ namespace N
         invoke<Void>(0x1D132D614DD86811ULL, handle);
     }
 
-    // Safe screen drawing helpers
     inline void DrawRect(float x, float y, float w, float h, int r, int g, int b, int a) {
         invoke<Void>(0x3A618A217E5154F0ULL, x, y, w, h, r, g, b, a);
     }
@@ -63,11 +61,33 @@ namespace N
 
 static void SafeShowStartupLoadingScreen()
 {
-    // 1. NEVER call ShutdownLoadingScreen() on Five Star Port!
-    // Let the mobile port finish its own internal boot phase first so pointers are valid.
+    // 1. Let Five Star Port finish its own native loading flag first
     DWORD bootWait = GetTickCount();
-    while (N::GetIsLoadingScreenActive() && (GetTickCount() - bootWait)  4000) {
-            // Timed out safely -> release handle and exit cleanly
+    while (N::GetIsLoadingScreenActive()) {
+        if ((GetTickCount() - bootWait) > 8000) {
+            break;
+        }
+        WAIT(0);
+    }
+
+    // 2. Wait until the player ped exists in the world so nothing crashes
+    DWORD pedWait = GetTickCount();
+    while (!N::DoesEntityExist(N::PlayerPedId()) || !N::IsPlayerPlaying(N::PlayerId())) {
+        if ((GetTickCount() - pedWait) > 10000) {
+            return;
+        }
+        WAIT(0);
+    }
+
+    // 3. Request GTA V's native Scaleform loading screen slideshow
+    int scaleform = N::RequestScaleformMovie("LOADING_SCREEN_NEW_GAME");
+    if (scaleform == 0) {
+        return;
+    }
+
+    DWORD loadWait = GetTickCount();
+    while (!N::HasScaleformMovieLoaded(scaleform)) {
+        if ((GetTickCount() - loadWait) > 4000) {
             N::SetScaleformMovieAsNoLongerNeeded(&scaleform);
             return;
         }
@@ -76,21 +96,22 @@ static void SafeShowStartupLoadingScreen()
         WAIT(0);
     }
 
-    // Ensure screen is visible if the game left it faded out
     if (N::IsScreenFadedOut()) {
         N::DoScreenFadeIn(250);
     }
 
-    // 4. Display the official Rockstar character slideshow for 11 seconds
+    // 4. Display the official character loading slideshow for 11 seconds
     const DWORD SHOW_DURATION_MS = 11000;
     DWORD showStart = GetTickCount();
 
-    while ((GetTickCount() - showStart) < SHOW_DURATION_MS) {
-        // Keep player still safely via input block instead of FreezeEntityPosition/SetPlayerControl
+    while (true) {
+        if ((GetTickCount() - showStart) >= SHOW_DURATION_MS) {
+            break;
+        }
+
         N::DisableAllControlActions(0);
         N::HideHudAndRadarThisFrame();
 
-        // Black backing + official fullscreen Scaleform loading slideshow
         N::DrawRect(0.5f, 0.5f, 1.0f, 1.0f, 0, 0, 0, 255);
         if (N::HasScaleformMovieLoaded(scaleform)) {
             N::DrawScaleformMovieFullscreen(scaleform, 255, 255, 255, 255, 0);
@@ -99,13 +120,16 @@ static void SafeShowStartupLoadingScreen()
         WAIT(0);
     }
 
-    // 5. Smooth fade transition into gameplay BEFORE freeing Scaleform memory
+    // 5. Smooth fade out before releasing Scaleform from GPU memory
     if (!N::IsScreenFadedOut() && !N::IsScreenFadingOut()) {
         N::DoScreenFadeOut(400);
     }
 
     DWORD fadeWait = GetTickCount();
-    while (!N::IsScreenFadedOut() && (GetTickCount() - fadeWait) < 500) {
+    while (!N::IsScreenFadedOut()) {
+        if ((GetTickCount() - fadeWait) > 500) {
+            break;
+        }
         N::DisableAllControlActions(0);
         N::HideHudAndRadarThisFrame();
         if (N::HasScaleformMovieLoaded(scaleform)) {
@@ -114,7 +138,7 @@ static void SafeShowStartupLoadingScreen()
         WAIT(0);
     }
 
-    // Stop drawing for 2 frames before releasing Scaleform handle (prevents render-thread crash!)
+    // 2-frame render buffer so the GPU finishes drawing before memory is freed
     N::DrawRect(0.5f, 0.5f, 1.0f, 1.0f, 0, 0, 0, 255);
     WAIT(0);
     N::DrawRect(0.5f, 0.5f, 1.0f, 1.0f, 0, 0, 0, 255);
@@ -139,14 +163,12 @@ void ScriptMain()
             SafeShowStartupLoadingScreen();
         }
         catch (...) {
-            // 100% crash guard: make sure screen isn't left black if an exception ever fires
             if (N::IsScreenFadedOut()) {
                 N::DoScreenFadeIn(500);
             }
         }
     }
 
-    // Sleep forever with zero CPU/memory overhead
     while (true) {
         WAIT(10000);
     }
