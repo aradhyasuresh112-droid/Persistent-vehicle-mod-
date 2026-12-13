@@ -6,6 +6,7 @@
 #include "types.h"
 
 #include <windows.h>
+#include <fstream>
 #include <vector>
 #include <string>
 #include <map>
@@ -24,12 +25,26 @@ static inline Vector3 MakeVec3(float x, float y, float z) {
 }
 
 // ============================================================================
+// DEBUG LOGGER (Creates bennys_debug.txt in GTA V root folder)
+// ============================================================================
+static void LogDebug(const std::string& msg) {
+    std::ofstream log("bennys_debug.txt", std::ios::app);
+    if (log.is_open()) {
+        log << msg << "\n";
+        log.close();
+    }
+}
+
+// ============================================================================
 // 64-BIT NATIVE WRAPPERS (Ensures compatibility across all ScriptHookV SDKs)
 // ============================================================================
 namespace N {
     inline Hash GetHashKey(const char* s) { return invoke<Hash>(0xD24D37CC275948CC, s); }
     inline Ped PlayerPedId() { return invoke<Ped>(0xD80958FC74E988A6); }
     inline Player PlayerId() { return invoke<Player>(0x4F8644AF03D0E0D6); }
+    inline BOOL IsPlayerPlaying(Player p) { return invoke<BOOL>(0x5E9564D8246B909A, p); }
+    inline BOOL GetIsLoadingScreenActive() { return invoke<BOOL>(0x10D0A8F259E93EC3); }
+    inline BOOL DoesEntityExist(Entity e) { return invoke<BOOL>(0x7239B21A38F536BA, e); }
     inline BOOL IsPedInAnyVehicle(Ped p, BOOL atGetIn) { return invoke<BOOL>(0x997ABD671D25CA0B, p, atGetIn); }
     inline Vehicle GetVehiclePedIsIn(Ped p, BOOL last) { return invoke<Vehicle>(0x9A9112A0FE9A4713, p, last); }
     inline Ped GetPedInVehicleSeat(Vehicle v, int seat) { return invoke<Ped>(0xBB40DD2270B65366, v, seat); }
@@ -58,6 +73,7 @@ namespace N {
     // IPL & Interior (Isolated — does NOT enable full MP maps)
     inline void RequestIpl(const char* ipl) { invoke<Void>(0x41B4893843BBDB74, ipl); }
     inline void RemoveIpl(const char* ipl) { invoke<Void>(0xEE6C5AD3ECE0A82D, ipl); }
+    inline BOOL IsIplActive(const char* ipl) { return invoke<BOOL>(0x88A741E44A2B3495, ipl); }
     inline int GetInteriorAtCoords(float x, float y, float z) { return invoke<int>(0xB0F7F8663821D9C3, x, y, z); }
     inline void PinInteriorInMemory(int id) { invoke<Void>(0x2CA429C029CCF247, id); }
     inline void RefreshInterior(int id) { invoke<Void>(0x41F37C3427C75AE0, id); }
@@ -74,6 +90,12 @@ namespace N {
     inline void AddTextComponentString(const char* s) { invoke<Void>(0x6C188BE134E074AA, s); }
     inline void EndTextCommandSetBlipName(Blip b) { invoke<Void>(0xBC38B49BCB83BC9B, b); }
     inline BOOL DoesBlipExist(Blip b) { return invoke<BOOL>(0xA6DB27D19ECBB7DA, b); }
+
+    // Notifications
+    inline void BeginTextCommandThefeedPost(const char* s) { invoke<Void>(0x202709F4C58A0424, s); }
+    inline int EndTextCommandThefeedPostTicker(BOOL isImportant, BOOL bHasTokens) {
+        return invoke<int>(0x2ED7843F8F801023, isImportant, bHasTokens);
+    }
 
     // Screen & Camera
     inline void DoScreenFadeOut(int ms) { invoke<Void>(0x891B5B39AC6302AF, ms); }
@@ -159,7 +181,6 @@ static const Vector3 WORKSHOP_POS   = MakeVec3(-211.798f, -1324.292f, 30.8904f);
 static const Vector3 SHOP_EXIT_POS  = MakeVec3(-205.68f, -1302.50f, 31.29f);
 static const Vector3 DOOR_OBJ_POS   = MakeVec3(-205.68f, -1310.68f, 30.29f);
 
-// Real Benny's Base -> Custom Vehicle Conversions
 static const std::map<std::string, std::string> BENNYS_UPGRADES = {
     {"banshee", "banshee2"},     {"buccaneer", "buccaneer2"}, {"chino", "chino2"},
     {"comet2", "comet3"},        {"diablous", "diablous2"},   {"elegy2", "elegy"},
@@ -175,8 +196,8 @@ static const std::map<std::string, std::string> BENNYS_UPGRADES = {
 
 struct ModCategory {
     std::string name;
-    int slot;         // 0-48 for native mod slots, negative for custom submenus
-    int camMode;      // 0=Ext, 1=Front, 2=Rear, 3=Wheels, 4=Interior, 5=Engine, 6=Trunk
+    int slot;
+    int camMode;
 };
 
 static const std::vector<ModCategory> ALL_CATEGORIES = {
@@ -235,7 +256,6 @@ static const std::vector<ModCategory> ALL_CATEGORIES = {
 // STATE VARIABLES
 // ============================================================================
 static Blip g_bennysBlip = 0;
-static bool g_interiorLoaded = false;
 static bool g_inShop = false;
 static Vehicle g_shopVeh = 0;
 static Cam g_shopCam = 0;
@@ -248,13 +268,19 @@ static MenuLevel g_menuLevel = LEVEL_MAIN;
 static int g_mainIdx = 0;
 static int g_subIdx = 0;
 static int g_activeSlot = -1;
-static int g_activeWheelType = 8; // Default to Benny's Original
+static int g_activeWheelType = 8;
 
 static std::vector<ModCategory> g_visibleCategories;
 
 // ============================================================================
 // UTILITY FUNCTIONS
 // ============================================================================
+static void ShowNotification(const char* text) {
+    N::BeginTextCommandThefeedPost("STRING");
+    N::AddTextComponentString(text);
+    N::EndTextCommandThefeedPostTicker(FALSE, TRUE);
+}
+
 static float Dist(const Vector3& a, const Vector3& b) {
     float dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
     return std::sqrt(dx * dx + dy * dy + dz * dz);
@@ -268,21 +294,24 @@ static std::string GetUpgradeTarget(Vehicle v) {
     return "";
 }
 
-static void LoadBennysInteriorOnly() {
-    if (g_interiorLoaded) return;
-    // Swap ONLY Benny's Strawberry IPLs without enabling full MP maps
-    N::RemoveIpl("sp1_10_fake_interior");
-    N::RemoveIpl("sp1_10_fake_interior_lod");
-    N::RequestIpl("sp1_10_real_interior");
-    N::RequestIpl("sp1_10_real_interior_lod");
+static void EnsureBennysLoaded(bool forceRefresh = false) {
+    // 1. Always ensure Benny's real interior IPL is active (without enabling full MP maps)
+    if (forceRefresh || !N::IsIplActive("sp1_10_real_interior")) {
+        N::RemoveIpl("sp1_10_fake_interior");
+        N::RemoveIpl("sp1_10_fake_interior_lod");
+        N::RequestIpl("sp1_10_real_interior");
+        N::RequestIpl("sp1_10_real_interior_lod");
 
-    int interiorId = N::GetInteriorAtCoords(WORKSHOP_POS.x, WORKSHOP_POS.y, WORKSHOP_POS.z);
-    if (interiorId != 0) {
-        N::PinInteriorInMemory(interiorId);
-        N::RefreshInterior(interiorId);
+        int interiorId = N::GetInteriorAtCoords(WORKSHOP_POS.x, WORKSHOP_POS.y, WORKSHOP_POS.z);
+        if (interiorId != 0) {
+            N::PinInteriorInMemory(interiorId);
+            N::RefreshInterior(interiorId);
+        }
+        LogDebug("[Benny's] Requested sp1_10_real_interior (Interior ID: " + std::to_string(interiorId) + ")");
     }
 
-    if (!N::DoesBlipExist(g_bennysBlip)) {
+    // 2. Always ensure the white Benny's blip exists (recreates after save loads/missions)
+    if (forceRefresh || !N::DoesBlipExist(g_bennysBlip)) {
         g_bennysBlip = N::AddBlipForCoord(DOOR_TRIGGER.x, DOOR_TRIGGER.y, DOOR_TRIGGER.z);
         N::SetBlipSprite(g_bennysBlip, 446);
         N::SetBlipColour(g_bennysBlip, 0); // White Benny's icon
@@ -290,8 +319,8 @@ static void LoadBennysInteriorOnly() {
         N::BeginTextCommandSetBlipName("STRING");
         N::AddTextComponentString("Benny's Original Motor Works");
         N::EndTextCommandSetBlipName(g_bennysBlip);
+        LogDebug("[Benny's] Created map blip (Handle: " + std::to_string(g_bennysBlip) + ")");
     }
-    g_interiorLoaded = true;
 }
 
 static void UpdateGarageShutter(const Vector3& playerPos) {
@@ -320,38 +349,37 @@ static void SetPreviewCamera(int mode) {
     Vector3 camPos = MakeVec3(v.x - 3.6f, v.y + 3.2f, v.z + 1.1f);
     Vector3 lookAt = MakeVec3(v.x, v.y, v.z + 0.2f);
 
-    // Auto-open doors/hood/trunk for interactive previews
     if (!g_doorsOpen) N::SetVehicleDoorsShut(g_shopVeh, FALSE);
 
     switch (mode) {
-    case 1: // Front
+    case 1:
         camPos = MakeVec3(v.x - 1.2f, v.y + 4.0f, v.z + 0.8f);
         lookAt = MakeVec3(v.x, v.y + 1.5f, v.z + 0.1f);
         break;
-    case 2: // Rear
+    case 2:
         camPos = MakeVec3(v.x + 1.5f, v.y - 4.2f, v.z + 0.9f);
         lookAt = MakeVec3(v.x, v.y - 1.5f, v.z + 0.1f);
         break;
-    case 3: // Wheels
+    case 3:
         camPos = MakeVec3(v.x - 3.0f, v.y + 0.5f, v.z + 0.35f);
         lookAt = MakeVec3(v.x - 0.8f, v.y + 0.8f, v.z - 0.1f);
         break;
-    case 4: // Interior
+    case 4:
         N::SetVehicleDoorOpen(g_shopVeh, 0, FALSE, FALSE);
         camPos = MakeVec3(v.x - 1.6f, v.y - 0.6f, v.z + 0.95f);
         lookAt = MakeVec3(v.x + 0.2f, v.y + 0.4f, v.z + 0.35f);
         break;
-    case 5: // Engine Bay
+    case 5:
         N::SetVehicleDoorOpen(g_shopVeh, 4, FALSE, FALSE);
         camPos = MakeVec3(v.x - 1.4f, v.y + 3.2f, v.z + 1.45f);
         lookAt = MakeVec3(v.x, v.y + 1.4f, v.z + 0.3f);
         break;
-    case 6: // Trunk / Audio
+    case 6:
         N::SetVehicleDoorOpen(g_shopVeh, 5, FALSE, FALSE);
         camPos = MakeVec3(v.x + 0.8f, v.y - 3.6f, v.z + 1.35f);
         lookAt = MakeVec3(v.x, v.y - 1.6f, v.z + 0.35f);
         break;
-    default: // Exterior 3/4
+    default:
         break;
     }
 
@@ -373,7 +401,7 @@ static void RebuildVisibleCategories() {
         } else if (cat.slot < 0) {
             g_visibleCategories.push_back(cat);
         } else if (cat.slot == 18) {
-            g_visibleCategories.push_back(cat); // Turbo is a toggle mod
+            g_visibleCategories.push_back(cat);
         } else {
             if (N::GetNumVehicleMods(g_shopVeh, cat.slot) > 0) {
                 g_visibleCategories.push_back(cat);
@@ -491,7 +519,6 @@ static void DrawMenuUI(const std::string& title, const std::vector<std::string>&
     const float rowH = 0.034f;
     const int maxVisible = 12;
 
-    // Benny's Banner Header
     N::DrawRect(menuX, headerY, menuW, headerH, 165, 25, 25, 240);
     DrawMenuText("BENNY'S MOTOR WORKS", menuX - 0.11f, headerY - 0.022f, 0.45f, 255, 255, 255);
     DrawMenuText(title, menuX - 0.11f, headerY + 0.008f, 0.28f, 230, 230, 230);
@@ -526,12 +553,12 @@ static void DrawMenuUI(const std::string& title, const std::vector<std::string>&
 static void ProcessShopMenu() {
     N::DisableAllControlActions(0);
 
-    bool up    = N::IsDisabledControlJustPressed(0, 172); // Arrow Up / D-Pad Up
-    bool down  = N::IsDisabledControlJustPressed(0, 173); // Arrow Down / D-Pad Down
-    bool left  = N::IsDisabledControlJustPressed(0, 174); // Arrow Left / D-Pad Left
-    bool right = N::IsDisabledControlJustPressed(0, 175); // Arrow Right / D-Pad Right
-    bool enter = N::IsDisabledControlJustPressed(0, 176); // Enter / A
-    bool back  = N::IsDisabledControlJustPressed(0, 177); // Backspace / B
+    bool up    = N::IsDisabledControlJustPressed(0, 172);
+    bool down  = N::IsDisabledControlJustPressed(0, 173);
+    bool left  = N::IsDisabledControlJustPressed(0, 174);
+    bool right = N::IsDisabledControlJustPressed(0, 175);
+    bool enter = N::IsDisabledControlJustPressed(0, 176);
+    bool back  = N::IsDisabledControlJustPressed(0, 177);
 
     std::string title = "CATEGORIES";
     std::vector<std::string> items;
@@ -698,27 +725,49 @@ static void ProcessShopMenu() {
 // MAIN SCRIPT ENTRY POINT
 // ============================================================================
 void ScriptMain() {
+    // Clear old log on startup
+    { std::ofstream clr("bennys_debug.txt", std::ios::trunc); }
+    LogDebug("[Benny's] ScriptMain started. Waiting for Story Mode to finish loading...");
+
+    // Wait until loading screen is completely gone and player is actively in-game
+    while (N::GetIsLoadingScreenActive() || !N::IsPlayerPlaying(N::PlayerId()) || !N::DoesEntityExist(N::PlayerPedId())) {
+        WAIT(250);
+    }
+    WAIT(2000); // Extra safety buffer after fade-in
+
+    LogDebug("[Benny's] Story Mode ready! Loading interior and blip...");
+    EnsureBennysLoaded(true);
+    ShowNotification("~r~Benny's Original Motor Works~s~ loaded! Press ~y~F10~s~ anytime to refresh.");
+
     while (true) {
-        LoadBennysInteriorOnly();
+        // Press F10 to force-reload interior & blip anytime
+        if (GetAsyncKeyState(VK_F10) & 1) {
+            EnsureBennysLoaded(true);
+            ShowNotification("~r~Benny's Motor Works:~s~ Refreshed blip & interior!");
+        }
+
+        // Automatically keep blip and interior active (handles save loads/missions)
+        EnsureBennysLoaded(false);
 
         Ped playerPed = N::PlayerPedId();
-        Vector3 pos = N::GetEntityCoords(playerPed, TRUE);
+        if (N::DoesEntityExist(playerPed)) {
+            Vector3 pos = N::GetEntityCoords(playerPed, TRUE);
+            UpdateGarageShutter(pos);
 
-        UpdateGarageShutter(pos);
+            if (g_inShop) {
+                ProcessShopMenu();
+            } else if (N::IsPedInAnyVehicle(playerPed, FALSE)) {
+                Vehicle veh = N::GetVehiclePedIsIn(playerPed, FALSE);
+                if (N::GetPedInVehicleSeat(veh, -1) == playerPed) {
+                    float d = Dist(pos, SHOP_ENTER_POS);
+                    if (d < 4.5f) {
+                        N::BeginTextCommandDisplayHelp("STRING");
+                        N::AddTextComponentString("Press ~INPUT_CONTEXT~ (E) to enter ~r~Benny's Original Motor Works~s~.");
+                        N::EndTextCommandDisplayHelp(0, FALSE, TRUE, -1);
 
-        if (g_inShop) {
-            ProcessShopMenu();
-        } else if (N::IsPedInAnyVehicle(playerPed, FALSE)) {
-            Vehicle veh = N::GetVehiclePedIsIn(playerPed, FALSE);
-            if (N::GetPedInVehicleSeat(veh, -1) == playerPed) {
-                float d = Dist(pos, SHOP_ENTER_POS);
-                if (d < 4.5f) {
-                    N::BeginTextCommandDisplayHelp("STRING");
-                    N::AddTextComponentString("Press ~INPUT_CONTEXT~ (E) to enter ~r~Benny's Original Motor Works~s~.");
-                    N::EndTextCommandDisplayHelp(0, FALSE, TRUE, -1);
-
-                    if (N::IsControlJustPressed(0, 51) || N::IsDisabledControlJustPressed(0, 51)) { // E / D-Pad Right
-                        EnterBennysWorkshop(veh);
+                        if (N::IsControlJustPressed(0, 51) || N::IsDisabledControlJustPressed(0, 51)) {
+                            EnterBennysWorkshop(veh);
+                        }
                     }
                 }
             }
