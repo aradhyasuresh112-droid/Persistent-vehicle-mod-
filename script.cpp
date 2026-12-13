@@ -5,121 +5,149 @@
 #include "nativeCaller.h"
 #include "script.h"
 
-// Direct 64-bit Native Hashes (Safe for all ScriptHookV SDK versions & Five Star Port)
 namespace N
 {
-    inline BOOL GetIsLoadingScreenActive() { return invoke<BOOL>(0x10D0A8F259E93EC9ULL); }
-    inline void ShutdownLoadingScreen()    { invoke<Void>(0x078EBE9809CCD637ULL); }
-    inline Player PlayerId()               { return invoke<Player>(0x4F8644AF03D0E0D6ULL); }
-    inline Ped PlayerPedId()               { return invoke<Ped>(0xD80958FC74E988A6ULL); }
-    inline BOOL IsPlayerPlaying(Player p)  { return invoke<BOOL>(0x5E9564D8246B909AULL, p); }
-    inline BOOL DoesEntityExist(Entity e)  { return invoke<BOOL>(0x7239B21A38F536BAULL, e); }
-    inline void SetPlayerControl(Player p, BOOL toggle, int flags) { invoke<Void>(0x8D32347D6D4C40A2ULL, p, toggle, flags); }
-    inline void FreezeEntityPosition(Entity e, BOOL toggle)        { invoke<Void>(0x428CA6DBD1094446ULL, e, toggle); }
+    inline BOOL GetIsLoadingScreenActive() {
+        return invoke<BOOL>(0x10D0A8F259E93EC9ULL);
+    }
+    inline Player PlayerId() {
+        return invoke<Player>(0x4F8644AF03D0E0D6ULL);
+    }
+    inline Ped PlayerPedId() {
+        return invoke<Ped>(0xD80958FC74E988A6ULL);
+    }
+    inline BOOL DoesEntityExist(Entity e) {
+        return invoke<BOOL>(0x7239B21A38F536BAULL, e);
+    }
+    inline BOOL IsPlayerPlaying(Player p) {
+        return invoke<BOOL>(0x5E9564D8246B909AULL, p);
+    }
 
-    inline void RequestStreamedTextureDict(const char* dict, BOOL p1)    { invoke<Void>(0xDFA2EF8E04127DD5ULL, dict, p1); }
-    inline BOOL HasStreamedTextureDictLoaded(const char* dict)           { return invoke<BOOL>(0x0145F696AAAAD2E4ULL, dict); }
-    inline void SetStreamedTextureDictAsNoLongerNeeded(const char* dict) { invoke<Void>(0xBE2CACCF5A8AA805ULL, dict); }
+    // Native Scaleform Movie functions (handles widescreen aspect ratio & real artwork layout)
+    inline int RequestScaleformMovie(const char* name) {
+        return invoke<int>(0x11FE353CF9733E6FULL, name);
+    }
+    inline BOOL HasScaleformMovieLoaded(int handle) {
+        return invoke<BOOL>(0x85F01B8D5B90570EULL, handle);
+    }
+    inline void DrawScaleformMovieFullscreen(int handle, int r, int g, int b, int a, int unk) {
+        invoke<Void>(0x0DF606929C105BE1ULL, handle, r, g, b, a, unk);
+    }
+    inline void SetScaleformMovieAsNoLongerNeeded(int* handle) {
+        invoke<Void>(0x1D132D614DD86811ULL, handle);
+    }
 
+    // Safe screen drawing helpers
     inline void DrawRect(float x, float y, float w, float h, int r, int g, int b, int a) {
         invoke<Void>(0x3A618A217E5154F0ULL, x, y, w, h, r, g, b, a);
     }
-    inline void DrawSprite(const char* dict, const char* tex, float x, float y, float w, float h, float rot, int r, int g, int b, int a) {
-        invoke<Void>(0xE7FFAE5EBF23D890ULL, dict, tex, x, y, w, h, rot, r, g, b, a);
+    inline void HideHudAndRadarThisFrame() {
+        invoke<Void>(0x719FF505F097FD20ULL);
     }
-    inline void SetScriptGfxDrawOrder(int order)   { invoke<Void>(0x61BB1D9B3A95D802ULL, order); }
-    inline void HideHudAndRadarThisFrame()         { invoke<Void>(0x719FF505F097FD20ULL); }
-    inline void DoScreenFadeIn(int duration)       { invoke<Void>(0xD4E8E24955024033ULL, duration); }
-    inline void DoScreenFadeOut(int duration)      { invoke<Void>(0x891B5B39AC6302AFULL, duration); }
-    inline BOOL IsScreenFadedOut()                 { return invoke<BOOL>(0xB16FCE9DDC7BA182ULL); }
-
-    inline void BeginTextCommandBusyspinnerOn(const char* type)   { invoke<Void>(0xABA17D7CE615ADBFULL, type); }
-    inline void AddTextComponentSubstringPlayerName(const char* s) { invoke<Void>(0x6C188BE134E074AAULL, s); }
-    inline void EndTextCommandBusyspinnerOn(int spinnerType)      { invoke<Void>(0xBD12F8228410D9B4ULL, spinnerType); }
-    inline void BusyspinnerOff()                                  { invoke<Void>(0x10D373323E5B9C0DULL); }
+    inline void DisableAllControlActions(int padIndex) {
+        invoke<Void>(0x5F4B6931816E599BULL, padIndex);
+    }
+    inline BOOL IsScreenFadedOut() {
+        return invoke<BOOL>(0xB16FCE9DDC7BA182ULL);
+    }
+    inline BOOL IsScreenFadingOut() {
+        return invoke<BOOL>(0x797AC7CB535BA28FULL);
+    }
+    inline void DoScreenFadeIn(int duration) {
+        invoke<Void>(0xD4E8E24955024033ULL, duration);
+    }
+    inline void DoScreenFadeOut(int duration) {
+        invoke<Void>(0x891B5B39AC6302AFULL, duration);
+    }
 }
 
-// loadingscreen0 = Bikini woman artwork; loadingscreen1 & 2 = Franklin / Michael / Trevor
-static const char* SLIDES[] = { "loadingscreen0", "loadingscreen1", "loadingscreen2" };
-static const int SLIDE_COUNT = 3;
-static const DWORD SLIDE_TIME_MS = 3500; // 3.5 seconds per slide (10.5s total)
-
-static void ShowStartupSlides()
+static void SafeShowStartupLoadingScreen()
 {
-    // Wait briefly if engine loading screen is still active, then hand off cleanly
-    DWORD t0 = GetTickCount();
-    while (N::GetIsLoadingScreenActive() && (GetTickCount() - t0) < 2500) {
-        WAIT(0);
-    }
-    N::ShutdownLoadingScreen();
-
-    // Request the 3 classic loading screen texture dictionaries
-    for (int i = 0; i < SLIDE_COUNT; ++i) {
-        N::RequestStreamedTextureDict(SLIDES[i], TRUE);
-    }
-
-    // Freeze player safely while artwork displays
-    Player player = N::PlayerId();
-    Ped ped = N::PlayerPedId();
-    N::SetPlayerControl(player, FALSE, 0);
-    if (N::DoesEntityExist(ped)) N::FreezeEntityPosition(ped, TRUE);
-
-    // Classic bottom-right Story Mode loading spinner
-    N::BeginTextCommandBusyspinnerOn("STRING");
-    N::AddTextComponentSubstringPlayerName("Loading Story Mode");
-    N::EndTextCommandBusyspinnerOn(4);
-
-    if (N::IsScreenFadedOut()) N::DoScreenFadeIn(200);
-
-    DWORD start = GetTickCount();
-    DWORD totalDuration = SLIDE_COUNT * SLIDE_TIME_MS;
-
-    while (true)
-    {
-        DWORD elapsed = GetTickCount() - start;
-        bool ready = N::IsPlayerPlaying(N::PlayerId()) && N::DoesEntityExist(N::PlayerPedId());
-
-        if ((elapsed >= totalDuration && ready) || elapsed >= 15000) {
-            break;
+    // 1. NEVER call ShutdownLoadingScreen() on Five Star Port!
+    // Let the mobile port finish its own internal boot phase first so pointers are valid.
+    DWORD bootWait = GetTickCount();
+    while (N::GetIsLoadingScreenActive() && (GetTickCount() - bootWait)  4000) {
+            // Timed out safely -> release handle and exit cleanly
+            N::SetScaleformMovieAsNoLongerNeeded(&scaleform);
+            return;
         }
-
-        int idx = (int)((elapsed / SLIDE_TIME_MS) % SLIDE_COUNT);
-        float progress = (float)(elapsed % SLIDE_TIME_MS) / (float)SLIDE_TIME_MS;
-        float zoom = 1.00f + (0.05f * progress); // Subtle smooth zoom
-
         N::HideHudAndRadarThisFrame();
-        N::SetScriptGfxDrawOrder(7);
         N::DrawRect(0.5f, 0.5f, 1.0f, 1.0f, 0, 0, 0, 255);
+        WAIT(0);
+    }
 
-        if (N::HasStreamedTextureDictLoaded(SLIDES[idx])) {
-            N::DrawSprite(SLIDES[idx], "background", 0.5f, 0.5f, zoom, zoom, 0.0f, 255, 255, 255, 255);
-            N::DrawSprite(SLIDES[idx], "foreground", 0.5f, 0.49f, zoom + 0.02f, zoom + 0.02f, 0.0f, 255, 255, 255, 255);
+    // Ensure screen is visible if the game left it faded out
+    if (N::IsScreenFadedOut()) {
+        N::DoScreenFadeIn(250);
+    }
+
+    // 4. Display the official Rockstar character slideshow for 11 seconds
+    const DWORD SHOW_DURATION_MS = 11000;
+    DWORD showStart = GetTickCount();
+
+    while ((GetTickCount() - showStart) < SHOW_DURATION_MS) {
+        // Keep player still safely via input block instead of FreezeEntityPosition/SetPlayerControl
+        N::DisableAllControlActions(0);
+        N::HideHudAndRadarThisFrame();
+
+        // Black backing + official fullscreen Scaleform loading slideshow
+        N::DrawRect(0.5f, 0.5f, 1.0f, 1.0f, 0, 0, 0, 255);
+        if (N::HasScaleformMovieLoaded(scaleform)) {
+            N::DrawScaleformMovieFullscreen(scaleform, 255, 255, 255, 255, 0);
         }
 
         WAIT(0);
     }
 
-    // Smooth fade into gameplay & free memory immediately
-    N::DoScreenFadeOut(350);
-    WAIT(350);
-
-    N::BusyspinnerOff();
-    for (int i = 0; i < SLIDE_COUNT; ++i) {
-        N::SetStreamedTextureDictAsNoLongerNeeded(SLIDES[i]);
+    // 5. Smooth fade transition into gameplay BEFORE freeing Scaleform memory
+    if (!N::IsScreenFadedOut() && !N::IsScreenFadingOut()) {
+        N::DoScreenFadeOut(400);
     }
 
-    ped = N::PlayerPedId();
-    if (N::DoesEntityExist(ped)) N::FreezeEntityPosition(ped, FALSE);
-    N::SetPlayerControl(N::PlayerId(), TRUE, 0);
+    DWORD fadeWait = GetTickCount();
+    while (!N::IsScreenFadedOut() && (GetTickCount() - fadeWait) < 500) {
+        N::DisableAllControlActions(0);
+        N::HideHudAndRadarThisFrame();
+        if (N::HasScaleformMovieLoaded(scaleform)) {
+            N::DrawScaleformMovieFullscreen(scaleform, 255, 255, 255, 255, 0);
+        }
+        WAIT(0);
+    }
+
+    // Stop drawing for 2 frames before releasing Scaleform handle (prevents render-thread crash!)
+    N::DrawRect(0.5f, 0.5f, 1.0f, 1.0f, 0, 0, 0, 255);
+    WAIT(0);
+    N::DrawRect(0.5f, 0.5f, 1.0f, 1.0f, 0, 0, 0, 255);
+    WAIT(0);
+
+    if (scaleform != 0) {
+        N::SetScaleformMovieAsNoLongerNeeded(&scaleform);
+        scaleform = 0;
+    }
+
+    WAIT(100);
     N::DoScreenFadeIn(600);
 }
 
 void ScriptMain()
 {
-    ShowStartupSlides();
+    static bool ranOnce = false;
 
-    // Sleep completely after startup so it uses 0% CPU/RAM during gameplay
+    if (!ranOnce) {
+        ranOnce = true;
+        try {
+            SafeShowStartupLoadingScreen();
+        }
+        catch (...) {
+            // 100% crash guard: make sure screen isn't left black if an exception ever fires
+            if (N::IsScreenFadedOut()) {
+                N::DoScreenFadeIn(500);
+            }
+        }
+    }
+
+    // Sleep forever with zero CPU/memory overhead
     while (true) {
-        WAIT(5000);
+        WAIT(10000);
     }
 }
