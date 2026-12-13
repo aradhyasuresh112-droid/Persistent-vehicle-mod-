@@ -2,19 +2,20 @@
 // BENNY'S ORIGINAL MOTOR WORKS - SINGLE PLAYER   (ScriptHookV .asi)
 //
 // Single-file rewrite for the Persistent-vehicle-mod- SDK layout.
-// Written from scratch against the public feature list of the SHVDN mods;
-// no code or assets from other mods are used.
+// Written from scratch; no code or assets from other mods are used.
 //
-// Config + log files are created next to GTA5.exe:
-//     BennysSP.ini   (auto-created on first run)
-//     BennysSP.log
+// MAP LOADING
+//   This .asi does NOT load the Benny's map itself. The map comes from the
+//   bennys_sp DLC pack (bennys_sp.oiv). That pack is tiny: it registers an
+//   overlay for the map tile "gta5_citye_scentral_01" that runs Rockstar's own
+//   MPLOWRIDER change-set in story mode (group GROUP_MAP_SP). So the real
+//   Benny's interior, props and graffiti are streamed by the game exactly as
+//   in GTA Online. This script only runs the shop on top of that, and
+//   deliberately never calls ON_ENTER_MP / REQUEST_IPL (they fight the DLC).
 //
-// IMPORTANT - what this file can and cannot do:
-//   * It runs the shop (entry rules, menus, cameras, pricing, conversions).
-//   * It CANNOT create Benny's map data. The Benny's interior/props are Online
-//     map content. Either enable [Map] EnableMpMap=1 in the INI, or provide the
-//     map through a DLC pack / other loader. Press F10 near the shop to get a
-//     diagnostic in the log telling you whether the Benny's props were found.
+// NO .ini - settings are the constants in namespace Cfg below (edit + rebuild).
+// The only file written is BennysSP.log next to GTA5.exe (Cfg::kLog = false stops it).
+// Press F10 near the shop for an on-screen map diagnostic.
 // ============================================================================
 #define NOMINMAX
 #include "script.h"
@@ -46,11 +47,27 @@ static inline Vector3 MakeVec3(float x, float y, float z) {
 }
 
 // ============================================================================
-// PATHS, LOGGING, CONFIG
+// SETTINGS (compile-time on purpose: no .ini file)
+// ============================================================================
+namespace Cfg {
+    static const bool  kLog                  = true;    // BennysSP.log next to GTA5.exe
+    static const bool  kUsePrices            = true;
+    static const int   kRepairCost           = 500;
+    static const int   kConvertCost          = 15000;
+    static const bool  kBlockWhenWanted      = true;
+    static const bool  kClearWantedOnRepaint = true;
+    static const bool  kAllowEmergency       = false;
+    static const bool  kAllowOversized       = false;
+    static const bool  kShowBlip             = true;
+    static const bool  kRequireBennysMap     = false;   // true = refuse entry unless the Benny's door prop was seen
+    static const int   kProbeSeconds         = 15;      // seconds near the shop before warning the map is missing
+    static const float kShopHeading          = 0.0f;    // degrees the car faces inside the workshop
+}
+
+// ============================================================================
+// LOGGING
 // ============================================================================
 static std::string g_logPath;
-static std::string g_iniPath;
-static bool        g_debug = true;
 
 static std::string ModDir() {
     char buf[MAX_PATH] = {};
@@ -61,76 +78,11 @@ static std::string ModDir() {
 }
 
 static void Log(const std::string& msg) {
-    if (!g_debug) return;
+    if (!Cfg::kLog) return;
     std::ofstream f(g_logPath.c_str(), std::ios::app);
     if (f.is_open()) {
         f << "[" << (unsigned long)GetTickCount() << "] " << msg << "\n";
     }
-}
-
-struct Config {
-    bool usePrices            = true;
-    bool blockWhenWanted      = true;
-    bool clearWantedOnRepaint = true;
-    bool allowEmergency       = false;
-    bool allowOversized       = false;
-    bool showBlip             = true;
-    bool enableMpMap          = false;
-    bool requireBennysMap     = false;
-    int  repairCost           = 500;
-    int  convertCost          = 15000;
-    int  probeSeconds         = 15;
-    int  shopHeading          = 0;
-};
-static Config g_cfg;
-
-static int IniInt(const char* section, const char* key, int def) {
-    return (int)GetPrivateProfileIntA(section, key, def, g_iniPath.c_str());
-}
-
-static void WriteDefaultIni() {
-    { std::ifstream t(g_iniPath.c_str()); if (t.good()) return; }
-    std::ofstream f(g_iniPath.c_str());
-    if (!f.is_open()) return;
-    f << "; BennysSP.ini - place next to GTA5.exe. 1 = on, 0 = off.\n"
-         "[General]\n"
-         "UsePrices=1\n"
-         "RepairCost=500\n"
-         "ConvertCost=15000\n"
-         "BlockWhenWanted=1\n"
-         "ClearWantedOnRepaint=1\n"
-         "AllowEmergency=0\n"
-         "AllowOversized=0\n"
-         "ShowBlip=1\n"
-         "; Heading (degrees) the car faces inside the workshop\n"
-         "ShopHeading=0\n"
-         "\n"
-         "[Map]\n"
-         "; 1 = call the game's ON_ENTER_MP once at startup (loads Online map content in story mode)\n"
-         "EnableMpMap=0\n"
-         "; 1 = refuse entry unless the Benny's garage door prop was detected near the shop\n"
-         "RequireBennysMap=0\n"
-         "; seconds near the shop before warning that Benny's props are missing\n"
-         "ProbeSeconds=15\n"
-         "\n"
-         "[Debug]\n"
-         "Log=1\n";
-}
-
-static void LoadConfig() {
-    g_cfg.usePrices            = IniInt("General", "UsePrices", 1) != 0;
-    g_cfg.repairCost           = IniInt("General", "RepairCost", 500);
-    g_cfg.convertCost          = IniInt("General", "ConvertCost", 15000);
-    g_cfg.blockWhenWanted      = IniInt("General", "BlockWhenWanted", 1) != 0;
-    g_cfg.clearWantedOnRepaint = IniInt("General", "ClearWantedOnRepaint", 1) != 0;
-    g_cfg.allowEmergency       = IniInt("General", "AllowEmergency", 0) != 0;
-    g_cfg.allowOversized       = IniInt("General", "AllowOversized", 0) != 0;
-    g_cfg.showBlip             = IniInt("General", "ShowBlip", 1) != 0;
-    g_cfg.shopHeading          = IniInt("General", "ShopHeading", 0);
-    g_cfg.enableMpMap          = IniInt("Map", "EnableMpMap", 0) != 0;
-    g_cfg.requireBennysMap     = IniInt("Map", "RequireBennysMap", 0) != 0;
-    g_cfg.probeSeconds         = IniInt("Map", "ProbeSeconds", 15);
-    g_debug                    = IniInt("Debug", "Log", 1) != 0;
 }
 
 // ============================================================================
@@ -191,7 +143,6 @@ namespace N {
     inline void DoScreenFadeOut(int ms) { invoke<Void>(0x891B5B39AC6302AF, ms); }
     inline void DoScreenFadeIn(int ms) { invoke<Void>(0xD4E8E24955024033, ms); }
     inline BOOL IsScreenFadedOut() { return invoke<BOOL>(0xB16FCE9DDC7BA182); }
-    inline BOOL IsScreenFadedIn() { return invoke<BOOL>(0x5A859503B0C08678); }
     inline Cam CreateCam(const char* name, BOOL active) { return invoke<Cam>(0xC3981DCE61D9E13F, name, active); }
     inline void SetCamCoord(Cam c, float x, float y, float z) { invoke<Void>(0x4D41783FB745E42E, c, x, y, z); }
     inline void PointCamAtCoord(Cam c, float x, float y, float z) { invoke<Void>(0xF75497BB865F0803, c, x, y, z); }
@@ -261,27 +212,16 @@ namespace N {
     }
 
     // ---------------------------------------------------------------- NEW ----
-    // Verified against a public native database:
-    //   GET_VEHICLE_CLASS, STAT_GET_INT, STAT_SET_INT, GET_DISPLAY_NAME_FROM_VEHICLE_MODEL
-    // Added from memory - confirm each name in your natives.h before trusting it:
-    //   IS_MODEL_IN_CDIMAGE, IS_MODEL_A_VEHICLE, GET_PLAYER_WANTED_LEVEL,
-    //   SET_PLAYER_WANTED_LEVEL(_NOW), IS_VALID_INTERIOR, IS_INTERIOR_READY,
-    //   ON_ENTER_MP, ON_ENTER_SP, SET_VEHICLE_TYRE_SMOKE_COLOR, DISPLAY_RADAR,
-    //   IS_SCREEN_FADED_IN
+    // Each hash below was checked against a public native database:
+    //   GET_VEHICLE_CLASS, STAT_GET_INT, STAT_SET_INT, GET_DISPLAY_NAME_FROM_VEHICLE_MODEL,
+    //   GET_PLAYER_WANTED_LEVEL, SET_PLAYER_WANTED_LEVEL, SET_PLAYER_WANTED_LEVEL_NOW, DISPLAY_RADAR
     inline int GetVehicleClass(Vehicle v) { return invoke<int>(0x29439776AAA00A62, v); }
     inline BOOL StatGetInt(Hash stat, int* out, int p2) { return invoke<BOOL>(0x767FBC2AC802EF3D, stat, out, p2); }
     inline BOOL StatSetInt(Hash stat, int val, BOOL save) { return invoke<BOOL>(0xB3271D7AB655B441, stat, val, save); }
     inline const char* GetDisplayNameFromVehicleModel(Hash m) { return invoke<const char*>(0xB215AAC32D25D019, m); }
-    inline BOOL IsModelInCdimage(Hash m) { return invoke<BOOL>(0x35EDD5B2E3FF01C0, m); }
-    inline BOOL IsModelAVehicle(Hash m) { return invoke<BOOL>(0x19AAC8F07BFEC53E, m); }
-    inline int GetPlayerWantedLevel(Player p) { return invoke<int>(0xE28E54FFC2D6D1D3, p); }
-    inline void SetPlayerWantedLevel(Player p, int lvl, BOOL delay) { invoke<Void>(0x39FF19C64EF7DA5B, p, lvl, delay); }
+    inline int GetPlayerWantedLevel(Player p) { return invoke<int>(0xE28E54788CE8F12D, p); }
+    inline void SetPlayerWantedLevel(Player p, int lvl, BOOL noMission) { invoke<Void>(0x39FF19C64EF7DA5B, p, lvl, noMission); }
     inline void SetPlayerWantedLevelNow(Player p, BOOL delay) { invoke<Void>(0xE0A7D1E497FFCD6F, p, delay); }
-    inline BOOL IsValidInterior(int id) { return invoke<BOOL>(0x26B0E73D7EAAF4D3, id); }
-    inline BOOL IsInteriorReady(int id) { return invoke<BOOL>(0x6726BDCCC1932F0E, id); }
-    inline void OnEnterMp() { invoke<Void>(0x0888C3502DBBEEF5); }
-    inline void OnEnterSp() { invoke<Void>(0xD7C10C4A637992C9); }
-    inline void SetVehicleTyreSmokeColor(Vehicle v, int r, int g, int b) { invoke<Void>(0xB5BA80F839791C0F, v, r, g, b); }
     inline void DisplayRadar(BOOL toggle) { invoke<Void>(0xA0EBB943C300E693, toggle); }
 }
 
@@ -384,17 +324,13 @@ static const NamedRGB NEON_PRESETS[7] = {
     {"White", 255, 255, 255}, {"Red", 255, 1, 1}, {"Electric Blue", 3, 83, 255},
     {"Mint Green", 0, 255, 140}, {"Hot Pink", 255, 62, 150}, {"Yellow", 255, 255, 0}, {"Purple", 150, 0, 255}
 };
-static const NamedRGB SMOKE_PRESETS[7] = {
-    {"White", 254, 254, 254}, {"Black", 1, 1, 1}, {"Red", 255, 1, 1}, {"Blue", 0, 120, 255},
-    {"Green", 0, 255, 80}, {"Orange", 255, 128, 0}, {"Purple", 150, 0, 255}
-};
 static const char* PLATE_NAMES[6] = { "Blue on White 1", "Yellow on Black", "Yellow on Blue", "Blue on White 2", "Blue on White 3", "Yankton" };
 static const char* TINT_NAMES[6]  = { "None", "Pure Black", "Dark Smoke", "Light Smoke", "Stock", "Limo" };
 
 // Placeholder prices - real LSC prices scale with vehicle value. Tune freely.
 static const int PRICE_PAINT = 700, PRICE_WHEEL = 1500, PRICE_TYRE_CUSTOM = 300, PRICE_BULLETPROOF = 1000;
 static const int PRICE_XENON = 1000, PRICE_XENON_COL = 200, PRICE_NEON = 2000, PRICE_NEON_COL = 200;
-static const int PRICE_SMOKE = 1000, PRICE_SMOKE_COL = 200, PRICE_PLATE = 200, PRICE_TINT = 300;
+static const int PRICE_SMOKE = 1000, PRICE_PLATE = 200, PRICE_TINT = 300;
 
 static int ModPrice(int slot, int idx) {
     if (idx < 0) return 0;
@@ -432,7 +368,7 @@ struct Snap {
 };
 
 // Menu state with no matching "get" native, tracked locally.
-struct LocalState { int intCol; int dashCol; int xenonIdx; int neonPreset; int smokePreset; };
+struct LocalState { int intCol; int dashCol; int xenonIdx; int neonPreset; };
 
 static Blip    g_blip = 0;
 static bool    g_inShop = false;
@@ -443,8 +379,8 @@ static bool    g_doorsOpen = false;
 static Screen  g_screen = SC_MAIN;
 static int     g_mainIdx = 0, g_subIdx = 0, g_activeSlot = -1;
 static Snap       g_base;
-static LocalState g_local     = { -1, -1, -1, 0, 0 };
-static LocalState g_baseLocal = { -1, -1, -1, 0, 0 };
+static LocalState g_local     = { -1, -1, -1, 0 };
+static LocalState g_baseLocal = { -1, -1, -1, 0 };
 static std::vector<ModCategory> g_visibleCategories;
 static std::vector<std::string> g_modNames;
 static std::string g_vehName;
@@ -457,7 +393,6 @@ static DWORD  g_doorFindTick = 0, g_doorMoveTick = 0;
 static bool   g_bennysDoorSeen = false;
 static DWORD  g_nearSince = 0, g_lastProbe = 0;
 static bool   g_probeWarned = false;
-static bool   g_mpEntered = false;
 
 // ============================================================================
 // UTILITIES
@@ -476,7 +411,7 @@ static float Dist(const Vector3& a, const Vector3& b) {
 }
 
 static Vector3 Rel(float ox, float oy, float oz) {
-    float r = (float)g_cfg.shopHeading * 3.14159265f / 180.0f;
+    float r = (float)Cfg::kShopHeading * 3.14159265f / 180.0f;
     float c = std::cos(r), s = std::sin(r);
     return MakeVec3(WORKSHOP_POS.x + ox * c - oy * s, WORKSHOP_POS.y + ox * s + oy * c, WORKSHOP_POS.z + oz);
 }
@@ -492,7 +427,7 @@ static std::string Money(int v) {
 }
 
 static std::string PriceLabel(int price) {
-    return (g_cfg.usePrices && price > 0) ? Money(price) : std::string();
+    return (Cfg::kUsePrices && price > 0) ? Money(price) : std::string();
 }
 
 static void FadeOutWait(int ms) {
@@ -530,7 +465,7 @@ static int GetCash() {
 }
 
 static bool TryCharge(int cost) {
-    if (!g_cfg.usePrices || cost <= 0) return true;
+    if (!Cfg::kUsePrices || cost <= 0) return true;
     Hash st = 0;
     if (!MoneyStat(st)) return true;
     int cash = 0;
@@ -547,7 +482,7 @@ static bool TryCharge(int cost) {
 }
 
 static void Refund(int cost) {
-    if (!g_cfg.usePrices || cost <= 0) return;
+    if (!Cfg::kUsePrices || cost <= 0) return;
     Hash st = 0;
     if (!MoneyStat(st)) return;
     int cash = 0;
@@ -632,8 +567,6 @@ static void ApplyLocal(Vehicle v, const LocalState& l) {
     N::SetVehicleXenonLightsColor(v, l.xenonIdx < 0 ? 255 : l.xenonIdx);
     const NamedRGB& n = NEON_PRESETS[l.neonPreset];
     N::SetVehicleNeonLightsColour(v, n.r, n.g, n.b);
-    const NamedRGB& s = SMOKE_PRESETS[l.smokePreset];
-    N::SetVehicleTyreSmokeColor(v, s.r, s.g, s.b);
 }
 
 static void RevertPreview() {
@@ -651,17 +584,17 @@ static bool CanEnterWith(Vehicle v, std::string& why) {
     case 14: case 15: case 16: case 21:
         why = "Benny's only works on land vehicles."; return false;
     case 18:
-        if (!g_cfg.allowEmergency) { why = "Benny's won't touch emergency vehicles."; return false; }
+        if (!Cfg::kAllowEmergency) { why = "Benny's won't touch emergency vehicles."; return false; }
         break;
     case 10: case 19: case 20:
-        if (!g_cfg.allowOversized) { why = "That vehicle is too big for the workshop."; return false; }
+        if (!Cfg::kAllowOversized) { why = "That vehicle is too big for the workshop."; return false; }
         break;
     default: break;
     }
-    if (g_cfg.blockWhenWanted && N::GetPlayerWantedLevel(N::PlayerId()) > 0) {
+    if (Cfg::kBlockWhenWanted && N::GetPlayerWantedLevel(N::PlayerId()) > 0) {
         why = "Lose the cops first."; return false;
     }
-    if (g_cfg.requireBennysMap && !g_bennysDoorSeen) {
+    if (Cfg::kRequireBennysMap && !g_bennysDoorSeen) {
         why = "Benny's map data isn't loaded (see BennysSP.log)."; return false;
     }
     return true;
@@ -671,21 +604,21 @@ static bool CanEnterWith(Vehicle v, std::string& why) {
 // MAP LOADING DIAGNOSTICS
 // ============================================================================
 static void DumpDiagnostics(bool notify) {
+    Vector3 p = N::GetEntityCoords(N::PlayerPedId(), TRUE);
+    float d = Dist(p, DOOR_TRIGGER);
     int id = N::GetInteriorAtCoords(WORKSHOP_POS.x, WORKSHOP_POS.y, WORKSHOP_POS.z);
-    bool valid = (id != 0) && N::IsValidInterior(id);
-    bool ready = valid && N::IsInteriorReady(id);
-    Hash dm = H(BENNYS_DOOR_MODEL);
-    bool modelKnown = N::IsModelInCdimage(dm) != 0;
-    Object door = N::GetClosestObjectOfType(DOOR_OBJ_POS.x, DOOR_OBJ_POS.y, DOOR_OBJ_POS.z, 15.0f, dm, FALSE, FALSE, FALSE);
-
+    Object door = N::GetClosestObjectOfType(DOOR_OBJ_POS.x, DOOR_OBJ_POS.y, DOOR_OBJ_POS.z, 15.0f,
+                                            H(BENNYS_DOOR_MODEL), FALSE, FALSE, FALSE);
     char buf[300];
-    std::snprintf(buf, sizeof(buf),
-        "[Diag] interior=%d valid=%d ready=%d | %s model known=%d | door prop near shop=%d | mpmap requested by us=%d",
-        id, (int)valid, (int)ready, BENNYS_DOOR_MODEL, (int)modelKnown, door ? 1 : 0, (int)g_mpEntered);
+    std::snprintf(buf, sizeof(buf), "[Diag] distance to shop=%.0fm interior id=%d | %s prop near door=%d | door seen earlier=%d",
+                  d, id, BENNYS_DOOR_MODEL, door ? 1 : 0, (int)g_bennysDoorSeen);
     Log(buf);
-    if (notify) {
-        std::snprintf(buf, sizeof(buf), "~r~Benny's~s~ interior ~y~%d~s~ ready ~y~%d~s~ | door prop ~y~%d~s~ | model ~y~%d",
-            id, (int)ready, door ? 1 : 0, (int)modelKnown);
+    if (!notify) return;
+    if (d > 150.0f) {
+        Notify("~r~Benny's~s~ diagnostic: drive within ~150 m of the shop, then press ~y~F10~s~ again.");
+    } else {
+        std::snprintf(buf, sizeof(buf), "~r~Benny's~s~ door prop: ~y~%s~s~ | interior id ~y~%d~s~ | seen ~y~%s",
+                      door ? "FOUND" : "missing", id, g_bennysDoorSeen ? "yes" : "no");
         Notify(buf);
     }
 }
@@ -698,16 +631,18 @@ static void ProbeBennysMap(const Vector3& pos) {
     if (now - g_lastProbe < 1000) return;
     g_lastProbe = now;
     if (g_bennysDoorSeen || g_probeWarned) return;
-    if (now - g_nearSince > (DWORD)(g_cfg.probeSeconds * 1000)) {
+    if (now - g_nearSince > (DWORD)(Cfg::kProbeSeconds * 1000)) {
         g_probeWarned = true;
-        Log("[Map] Benny's garage door prop was NOT found. Benny's map data is not active.");
+        Log("[Map] Benny's garage door prop was NOT found near the shop. Is bennys_sp.oiv installed? It needs "
+            "update\\x64\\dlcpacks\\bennys_sp\\dlc.rpf AND dlcpacks:/bennys_sp/ in update.rpf\\common\\data\\dlclist.xml "
+            "(inside your mods folder if you use one).");
         DumpDiagnostics(false);
-        Notify("~r~Benny's~s~ map data not detected. Set ~y~EnableMpMap=1~s~ in BennysSP.ini or load it another way. See BennysSP.log.");
+        Notify("~r~Benny's~s~ map not detected. Reinstall ~y~bennys_sp.oiv~s~ (details in BennysSP.log).");
     }
 }
 
 static void EnsureBlip() {
-    if (!g_cfg.showBlip) return;
+    if (!Cfg::kShowBlip) return;
     if (g_blip && N::DoesBlipExist(g_blip)) return;
     g_blip = N::AddBlipForCoord(DOOR_TRIGGER.x, DOOR_TRIGGER.y, DOOR_TRIGGER.z);
     N::SetBlipSprite(g_blip, 446);
@@ -795,7 +730,7 @@ static void RebuildVisibleCategories() {
     N::SetVehicleModKit(g_shopVeh, 0);
 
     std::string target = GetUpgradeTarget(g_shopVeh);
-    bool hasUpgrade = !target.empty() && N::IsModelInCdimage(H(target.c_str())) && N::IsModelAVehicle(H(target.c_str()));
+    bool hasUpgrade = !target.empty();
 
     for (const auto& cat : ALL_CATEGORIES) {
         if (cat.slot == -100)      { if (hasUpgrade) g_visibleCategories.push_back(cat); }
@@ -826,28 +761,23 @@ static void ConvertToBennysCustom() {
     if (targetName.empty()) return;
 
     Hash th = H(targetName.c_str());
-    if (!N::IsModelInCdimage(th) || !N::IsModelAVehicle(th)) {
-        Notify("~r~That Benny's model isn't installed in your game.");
-        Log("[Convert] target model not in CD image: " + targetName);
-        return;
-    }
-    if (!TryCharge(g_cfg.convertCost)) return;
+    if (!TryCharge(Cfg::kConvertCost)) return;
 
     N::RequestModel(th);
     DWORD t0 = GetTickCount();
     while (!N::HasModelLoaded(th) && GetTickCount() - t0 < 3000) WAIT(10);
     if (!N::HasModelLoaded(th)) {
-        Refund(g_cfg.convertCost);
-        Notify("~r~Couldn't load the Benny's model.");
+        Refund(Cfg::kConvertCost);
+        Notify("~r~That Benny's model isn't installed in your game.");
         Log("[Convert] model failed to load: " + targetName);
         return;
     }
 
     std::string plate = N::GetVehicleNumberPlateText(g_shopVeh) ? N::GetVehicleNumberPlateText(g_shopVeh) : "";
     Vehicle oldVeh = g_shopVeh;
-    Vehicle nv = N::CreateVehicle(th, WORKSHOP_POS.x, WORKSHOP_POS.y, WORKSHOP_POS.z, (float)g_cfg.shopHeading, FALSE, TRUE);
+    Vehicle nv = N::CreateVehicle(th, WORKSHOP_POS.x, WORKSHOP_POS.y, WORKSHOP_POS.z, (float)Cfg::kShopHeading, FALSE, TRUE);
     if (!nv) {
-        Refund(g_cfg.convertCost);
+        Refund(Cfg::kConvertCost);
         N::SetModelAsNoLongerNeeded(th);
         Notify("~r~Couldn't create the Benny's vehicle.");
         return;
@@ -890,21 +820,18 @@ static void EnterBennysWorkshop(Vehicle veh) {
     g_camMode = -1;
 
     N::SetEntityCoords(veh, WORKSHOP_POS.x, WORKSHOP_POS.y, WORKSHOP_POS.z, FALSE, FALSE, FALSE, TRUE);
-    N::SetEntityHeading(veh, (float)g_cfg.shopHeading);
+    N::SetEntityHeading(veh, (float)Cfg::kShopHeading);
     N::FreezeEntityPosition(veh, TRUE);
 
     int id = N::GetInteriorAtCoords(WORKSHOP_POS.x, WORKSHOP_POS.y, WORKSHOP_POS.z);
-    if (id != 0) {
-        N::PinInteriorInMemory(id);
-        DWORD t0 = GetTickCount();
-        while (!(N::IsValidInterior(id) && N::IsInteriorReady(id)) && GetTickCount() - t0 < 2000) WAIT(50);
-    }
+    if (id != 0) N::PinInteriorInMemory(id);
+    WAIT(600);   // let the interior and collision stream in while the screen is black
     N::SetVehicleOnGroundProperly(veh);
     N::SetVehicleEngineOn(veh, TRUE, TRUE, FALSE);
     N::SetVehicleLights(veh, 2);
 
     g_base = Capture(veh);
-    g_local = g_baseLocal = LocalState{ -1, -1, -1, 0, 0 };
+    g_local = g_baseLocal = LocalState{ -1, -1, -1, 0 };
     CacheVehicleName(veh);
     RebuildVisibleCategories();
     N::DisplayRadar(FALSE);
@@ -1002,7 +929,7 @@ static void DrawMenuUI(const std::string& title, const std::vector<std::string>&
     float fy = headerY + (headerH * 0.5f) + (rowH * 0.5f) + ((end - start) * rowH);
     N::DrawRect(menuX, fy, menuW, rowH, 25, 25, 25, 230);
     int cash = GetCash();
-    if (g_cfg.usePrices && cash >= 0) DrawMenuText(Money(cash), menuX - 0.112f, fy - 0.012f, 0.28f, 114, 204, 114);
+    if (Cfg::kUsePrices && cash >= 0) DrawMenuText(Money(cash), menuX - 0.112f, fy - 0.012f, 0.28f, 114, 204, 114);
     if (total > 0) DrawMenuText(std::to_string(selected + 1) + " / " + std::to_string(total), menuX + 0.112f, fy - 0.012f, 0.26f, 200, 200, 200, true);
     DrawMenuText("UP/DOWN select  LEFT/RIGHT adjust  ENTER buy  BACK return", menuX - 0.112f, fy + rowH * 0.6f, 0.22f, 200, 200, 200);
 }
@@ -1040,7 +967,7 @@ static void GoBackToMain() {
 }
 
 static void ClearWantedAfterPaint() {
-    if (!g_cfg.clearWantedOnRepaint) return;
+    if (!Cfg::kClearWantedOnRepaint) return;
     Player p = N::PlayerId();
     if (N::GetPlayerWantedLevel(p) > 0) {
         N::SetPlayerWantedLevel(p, 0, FALSE);
@@ -1054,8 +981,8 @@ static void ScreenMain(const Input& in) {
     for (size_t i = 0; i < g_visibleCategories.size(); ++i) {
         const ModCategory& c = g_visibleCategories[i];
         items.push_back(c.name);
-        if (c.slot == -100)      badges.push_back(g_cfg.usePrices ? Money(g_cfg.convertCost) : "UPGRADE");
-        else if (c.slot == -101) badges.push_back(PriceLabel(g_cfg.repairCost));
+        if (c.slot == -100)      badges.push_back(Cfg::kUsePrices ? Money(Cfg::kConvertCost) : "UPGRADE");
+        else if (c.slot == -101) badges.push_back(PriceLabel(Cfg::kRepairCost));
         else                     badges.push_back("");
     }
     if (items.empty()) { if (in.back) ExitBennysWorkshop(); return; }
@@ -1069,7 +996,7 @@ static void ScreenMain(const Input& in) {
         g_subIdx = 0;
         if (slot == -100)      ConvertToBennysCustom();
         else if (slot == -101) {
-            if (TryCharge(g_cfg.repairCost)) {
+            if (TryCharge(Cfg::kRepairCost)) {
                 N::SetVehicleFixed(g_shopVeh);
                 N::SetVehicleDirtLevel(g_shopVeh, 0.0f);
                 g_base = Capture(g_shopVeh);   // SET_VEHICLE_FIXED can reset some state
@@ -1256,14 +1183,13 @@ static void ScreenLights(const Input& in) {
     bool neons = N::IsVehicleNeonLightEnabled(g_shopVeh, 0) != 0;
     bool smoke = N::IsToggleModOn(g_shopVeh, 20) != 0;
 
-    std::vector<std::string> items = { "Xenon Headlights", "Headlight Colour", "Underglow Neons", "Neon Colour", "Tyre Smoke", "Smoke Colour" };
+    std::vector<std::string> items = { "Xenon Headlights", "Headlight Colour", "Underglow Neons", "Neon Colour", "Tyre Smoke" };
     std::vector<std::string> badges = {
         xenon ? "ON" : (std::string("OFF  ") + PriceLabel(PRICE_XENON)),
         g_local.xenonIdx < 0 ? "Default" : XENON_NAMES[g_local.xenonIdx],
         neons ? "ON" : (std::string("OFF  ") + PriceLabel(PRICE_NEON)),
         NEON_PRESETS[g_local.neonPreset].name,
-        smoke ? "ON" : (std::string("OFF  ") + PriceLabel(PRICE_SMOKE)),
-        SMOKE_PRESETS[g_local.smokePreset].name
+        smoke ? "ON" : (std::string("OFF  ") + PriceLabel(PRICE_SMOKE))
     };
 
     Nav(in, (int)items.size(), g_subIdx);
@@ -1279,10 +1205,6 @@ static void ScreenLights(const Input& in) {
             g_local.neonPreset = (g_local.neonPreset + delta + 7) % 7;
             const NamedRGB& n = NEON_PRESETS[g_local.neonPreset];
             N::SetVehicleNeonLightsColour(g_shopVeh, n.r, n.g, n.b);
-        } else if (g_subIdx == 5) {
-            g_local.smokePreset = (g_local.smokePreset + delta + 7) % 7;
-            const NamedRGB& n = SMOKE_PRESETS[g_local.smokePreset];
-            N::SetVehicleTyreSmokeColor(g_shopVeh, n.r, n.g, n.b);
         }
     }
 
@@ -1304,9 +1226,6 @@ static void ScreenLights(const Input& in) {
         } else if (g_subIdx == 4) {
             bool want = !smoke;
             if (!want || TryCharge(PRICE_SMOKE)) { N::ToggleVehicleMod(g_shopVeh, 20, want); g_base.smoke = want; }
-        } else if (g_subIdx == 5) {
-            if (g_local.smokePreset == g_baseLocal.smokePreset) Sfx("ERROR");
-            else if (TryCharge(PRICE_SMOKE_COL)) g_baseLocal.smokePreset = g_local.smokePreset;
         }
     }
     if (in.back) { GoBackToMain(); return; }
@@ -1369,26 +1288,15 @@ static void ProcessShopMenu() {
 // MAIN SCRIPT ENTRY POINT
 // ============================================================================
 void ScriptMain() {
-    std::string dir = ModDir();
-    g_logPath = dir + "BennysSP.log";
-    g_iniPath = dir + "BennysSP.ini";
-    { std::ofstream clr(g_logPath.c_str(), std::ios::trunc); }
-    WriteDefaultIni();
-    LoadConfig();
-    Log("[Boot] ScriptMain started. EnableMpMap=" + std::to_string((int)g_cfg.enableMpMap) +
-        " UsePrices=" + std::to_string((int)g_cfg.usePrices));
+    g_logPath = ModDir() + "BennysSP.log";
+    if (Cfg::kLog) { std::ofstream clr(g_logPath.c_str(), std::ios::trunc); }
+    Log("[Boot] ScriptMain started. Map comes from the bennys_sp DLC; this script does not load it.");
 
     while (N::GetIsLoadingScreenActive() || !N::IsPlayerPlaying(N::PlayerId()) || !N::DoesEntityExist(N::PlayerPedId())) {
         WAIT(250);
     }
     WAIT(2000);
 
-    if (g_cfg.enableMpMap && !g_mpEntered) {
-        N::OnEnterMp();
-        g_mpEntered = true;
-        Log("[Map] ON_ENTER_MP called once.");
-        WAIT(1500);
-    }
     Log("[Boot] Story mode ready.");
     Notify("~r~Benny's Original Motor Works~s~ ready. Press ~y~F10~s~ near the shop for a map diagnostic.");
 
