@@ -42,6 +42,8 @@ namespace Nat {
 inline void ON_ENTER_MP() { invoke<Void>(0x0888C3502DBBEEF5); }
 inline BOOL GET_IS_LOADING_SCREEN_ACTIVE() { return invoke<BOOL>(0x10D0A8F259E93EC9); }
 inline void SET_INSTANCE_PRIORITY_MODE(int mode) { invoke<Void>(0x9BAE5AD2508DF078, mode); }
+inline void EXECUTE_CONTENT_CHANGESET_GROUP_FOR_ALL(Hash hash) { invoke<Void>(0x6BEDF5769AC2DC07, hash); }
+inline void REVERT_CONTENT_CHANGESET_GROUP_FOR_ALL(Hash hash) { invoke<Void>(0x3C1978285B036B25, hash); }
 inline void REQUEST_IPL(const char* iplName) { invoke<Void>(0x41B4893843BBDB74, iplName); }
 inline BOOL IS_IPL_ACTIVE(const char* iplName) { return invoke<BOOL>(0x88A741E44A2B3495, iplName); }
 
@@ -305,6 +307,10 @@ static const float EXIT_X = -205.6828f;
 static const float EXIT_Y = -1303.500f;
 static const float EXIT_Z = 31.29572f;
 static const float EXIT_HEADING = 0.0f;
+
+// Content changeset group hashes (Rockstar fm_deathmatch_creator / fm_race_creator swap)
+static const Hash GROUP_MAP_SP_HASH = 0x578F99E2U; // GROUP_MAP_SP
+static const Hash GROUP_MAP_HASH    = 0xBCC89179U; // GROUP_MAP (contains MPLOWRIDER_GTA5_CITYE_SCENTRAL_01)
 
 // Exact 7 Lowrider IPLs for Benny's exterior, graffiti, signage, props & MLO interior
 static const char* BENNYS_PRIMARY_IPL = "lr_sc1_02_interior_0_supermod_int_milo_";
@@ -619,21 +625,31 @@ inline int EstimateModPrice(int modType, int modIdx) {
 }
 
 // ============================================================================
-// 4. MAP LOADER & GARAGE DOOR CONTROLLER (BennysMapLoader-verified flow)
+// 4. MAP LOADER & GARAGE DOOR CONTROLLER (One-shot, zero-flicker state machine)
 // ============================================================================
 struct MapManager {
-    bool mpMapsLoaded = false;
-    bool iplsRequested = false;
+    enum LoadStage {
+        STAGE_WAIT_GAMEPLAY = 0,
+        STAGE_RUN_ON_ENTER_MP,
+        STAGE_VERIFY_AFTER_MP,
+        STAGE_VERIFY_AFTER_CHANGESET,
+        STAGE_DONE
+    };
+
+    LoadStage loadStage = STAGE_WAIT_GAMEPLAY;
     bool interiorActivated = false;
     bool interiorPinned = false;
     bool doorModelRequested = false;
     bool doorCurrentlyOpen = false;
+    bool doorUnstreamedUnlocked = false;
+    bool readyNotified = false;
     int  interiorId = 0;
     Blip bennysBlip = 0;
     Hash doorSystemHash = 0;
     int  gameplayReadyAt = 0;
+    int  stageWaitUntil = 0;
     int  nextDoorUpdateAt = 0;
-    int  nextMapVerifyAt = 0;
+    int  nextInteriorCheckAt = 0;
 
     void EnsureBlip() {
         if (!Nat::DOES_BLIP_EXIST(bennysBlip)) {
@@ -655,14 +671,18 @@ struct MapManager {
         return 0;
     }
 
-    void RequestAllBennysIpls() {
+    bool IsBennysLoaded() {
+        if (Nat::IS_IPL_ACTIVE(BENNYS_PRIMARY_IPL) != FALSE) return true;
+        return ProbeBennysInterior() != 0;
+    }
+
+    void RequestAllBennysIplsOnce() {
         const size_t count = sizeof(BENNYS_LOWRIDER_IPLS) / sizeof(BENNYS_LOWRIDER_IPLS[0]);
         for (size_t i = 0; i < count; ++i) {
             if (!Nat::IS_IPL_ACTIVE(BENNYS_LOWRIDER_IPLS[i])) {
                 Nat::REQUEST_IPL(BENNYS_LOWRIDER_IPLS[i]);
             }
         }
-        iplsRequested = true;
     }
 
     void ActivateInterior(int id) {
@@ -676,29 +696,76 @@ struct MapManager {
         interiorPinned = true;
     }
 
-    void EnsureMapLoadedDeferred(int now) {
+    void StepMapLoader(int now) {
+        if (loadStage == STAGE_DONE) return;
         if (Nat::GET_IS_LOADING_SCREEN_ACTIVE() || Nat::IS_PLAYER_SWITCH_IN_PROGRESS()) return;
         if (!Nat::IS_PLAYER_PLAYING(Nat::PLAYER_ID())) return;
 
-        // Wait 2.5s after stable gameplay begins (matching BennysMapLoader deferred construction)
-        if (gameplayReadyAt == 0) {
-            gameplayReadyAt = now + 2500;
+        if (loadStage == STAGE_WAIT_GAMEPLAY) {
+            if (gameplayReadyAt == 0) {
+                gameplayReadyAt = now + 3000;
+                return;
+            }
+            if (now < gameplayReadyAt) return;
+            loadStage = STAGE_RUN_ON_ENTER_MP;
+        }
+
+        if (loadStage == STAGE_RUN_ON_ENTER_MP) {
+            if (IsBennysLoaded()) {
+                RequestAllBennysIplsOnce();
+                int id = ProbeBennysInterior();
+                if (id != 0) ActivateInterior(id);
+                loadStage = STAGE_DONE;
+                return;
+            }
+
+            // Pass 1 (one-shot): enable MP DLC maps + request Benny's 7 Lowrider IPLs
+            Nat::SET_INSTANCE_PRIORITY_MODE(1);
+            Nat::ON_ENTER_MP();
+            RequestAllBennysIplsOnce();
+            stageWaitUntil = now + 3500;
+            loadStage = STAGE_VERIFY_AFTER_MP;
             return;
         }
-        if (now < gameplayReadyAt) return;
 
-        if (!mpMapsLoaded) {
-            // Check if another mod/DLC already loaded Benny's before calling ON_ENTER_MP
-            bool alreadyLoaded = (Nat::IS_IPL_ACTIVE(BENNYS_PRIMARY_IPL) != FALSE) || (ProbeBennysInterior() != 0);
-            if (!alreadyLoaded) {
-                Nat::SET_INSTANCE_PRIORITY_MODE(1);
-                Nat::ON_ENTER_MP();
+        if (loadStage == STAGE_VERIFY_AFTER_MP) {
+            if (now < stageWaitUntil) return;
+
+            if (IsBennysLoaded()) {
+                RequestAllBennysIplsOnce();
+                int id = ProbeBennysInterior();
+                if (id != 0) ActivateInterior(id);
+                if (!readyNotified) {
+                    ShowNotification("~y~Benny's Original Motor Works~s~ is open.");
+                    readyNotified = true;
+                }
+                loadStage = STAGE_DONE;
+                return;
             }
-            RequestAllBennysIpls();
-            mpMapsLoaded = true;
-            doorSystemHash = 0;
-            interiorActivated = false;
-            interiorPinned = false;
+
+            // Pass 2 (one-shot fallback): Rockstar's official GROUP_MAP_SP -> GROUP_MAP changeset swap
+            // Used by fm_deathmatch_creator & fm_race_creator to unload SP Strawberry shell & load Benny's
+            Nat::REVERT_CONTENT_CHANGESET_GROUP_FOR_ALL(GROUP_MAP_SP_HASH);
+            Nat::EXECUTE_CONTENT_CHANGESET_GROUP_FOR_ALL(GROUP_MAP_HASH);
+            Nat::SET_INSTANCE_PRIORITY_MODE(1);
+            RequestAllBennysIplsOnce();
+            stageWaitUntil = now + 3500;
+            loadStage = STAGE_VERIFY_AFTER_CHANGESET;
+            return;
+        }
+
+        if (loadStage == STAGE_VERIFY_AFTER_CHANGESET) {
+            if (now < stageWaitUntil) return;
+
+            RequestAllBennysIplsOnce();
+            int id = ProbeBennysInterior();
+            if (id != 0) ActivateInterior(id);
+            if (IsBennysLoaded() && !readyNotified) {
+                ShowNotification("~y~Benny's Original Motor Works~s~ is open.");
+                readyNotified = true;
+            }
+            // Latch permanently to STAGE_DONE so map reload natives NEVER loop or flicker textures
+            loadStage = STAGE_DONE;
         }
     }
 
@@ -708,13 +775,14 @@ struct MapManager {
 
         float distToDoor = Dist3D(playerPos, DOOR_X, DOOR_Y, DOOR_Z);
 
-        // Preload door model at 35m, release at 45m (matching BennysMapLoader)
-        if (distToDoor < 35.0f && !doorModelRequested) {
+        // Preload door model at 40m, release at 55m
+        if (distToDoor < 40.0f && !doorModelRequested) {
             Nat::REQUEST_MODEL(DOOR_MODEL_HASH);
             doorModelRequested = true;
-        } else if (distToDoor > 45.0f && doorModelRequested) {
+        } else if (distToDoor > 55.0f && doorModelRequested) {
             Nat::SET_MODEL_AS_NO_LONGER_NEEDED(DOOR_MODEL_HASH);
             doorModelRequested = false;
+            doorUnstreamedUnlocked = false;
         }
 
         if (distToDoor > 65.0f) return;
@@ -727,10 +795,13 @@ struct MapManager {
             if (Nat::DOES_ENTITY_EXIST(v)) horn = (Nat::IS_HORN_ACTIVE(v) != FALSE);
         }
 
-        bool shouldOpen = !inShopMenu && ((distToDoor < 15.0f && inVeh) || (distToDoor < 12.0f && horn) || distToDoor < 6.0f);
+        bool shouldOpen = !inShopMenu && ((distToDoor < 18.0f && inVeh) || (distToDoor < 14.0f && horn) || distToDoor < 7.0f);
 
-        // Step 1: Unlock/lock unstreamed door so it starts in the right state before physics load
-        if (shouldOpen != doorCurrentlyOpen) {
+        // Step 1: Ensure unstreamed door starts unlocked when player approaches
+        if (distToDoor < 35.0f && !doorUnstreamedUnlocked) {
+            Nat::SET_LOCKED_UNSTREAMED_IN_DOOR_OF_TYPE(DOOR_MODEL_HASH, DOOR_X, DOOR_Y, DOOR_Z, FALSE, 0.0f, 50.0f, 0.0f);
+            doorUnstreamedUnlocked = true;
+        } else if (shouldOpen != doorCurrentlyOpen) {
             Nat::SET_LOCKED_UNSTREAMED_IN_DOOR_OF_TYPE(DOOR_MODEL_HASH, DOOR_X, DOOR_Y, DOOR_Z, shouldOpen ? FALSE : TRUE, 0.0f, 50.0f, 0.0f);
         }
 
@@ -739,10 +810,10 @@ struct MapManager {
             Hash existingHash = 0;
             if (Nat::DOOR_SYSTEM_FIND_EXISTING_DOOR(DOOR_X, DOOR_Y, DOOR_Z, DOOR_MODEL_HASH, &existingHash) && existingHash != 0) {
                 doorSystemHash = existingHash;
-            } else if (distToDoor < 25.0f && Nat::HAS_MODEL_LOADED(DOOR_MODEL_HASH)) {
+            } else if (distToDoor < 30.0f && Nat::HAS_MODEL_LOADED(DOOR_MODEL_HASH)) {
                 Hash fallbackHash = Nat::GET_HASH_KEY("bennys_sp_main_door");
                 Nat::ADD_DOOR_TO_SYSTEM(fallbackHash, DOOR_MODEL_HASH, DOOR_X, DOOR_Y, DOOR_Z, FALSE, FALSE, TRUE);
-                Nat::DOOR_SYSTEM_SET_AUTOMATIC_DISTANCE(fallbackHash, 15.0f, FALSE, TRUE);
+                Nat::DOOR_SYSTEM_SET_AUTOMATIC_DISTANCE(fallbackHash, 18.0f, FALSE, TRUE);
                 doorSystemHash = fallbackHash;
             }
         }
@@ -754,7 +825,7 @@ struct MapManager {
                 Nat::DOOR_SYSTEM_SET_OPEN_RATIO(doorSystemHash, 1.0f, FALSE, TRUE);
                 Nat::DOOR_SYSTEM_SET_HOLD_OPEN(doorSystemHash, TRUE);
                 doorCurrentlyOpen = true;
-            } else if (!shouldOpen && doorCurrentlyOpen && (inShopMenu || distToDoor > 18.0f)) {
+            } else if (!shouldOpen && doorCurrentlyOpen && (inShopMenu || distToDoor > 20.0f)) {
                 Nat::DOOR_SYSTEM_SET_HOLD_OPEN(doorSystemHash, FALSE);
                 Nat::DOOR_SYSTEM_SET_OPEN_RATIO(doorSystemHash, 0.0f, FALSE, TRUE);
                 Nat::DOOR_SYSTEM_SET_DOOR_STATE(doorSystemHash, 1, FALSE, TRUE);
@@ -766,25 +837,17 @@ struct MapManager {
     void UpdateNearShop(const Vector3& playerPos, bool inShopMenu) {
         int now = Nat::GET_GAME_TIMER();
         EnsureBlip();
-        EnsureMapLoadedDeferred(now);
-        if (!mpMapsLoaded) return;
+        StepMapLoader(now);
 
         float distToShop = Dist3D(playerPos, SHOP_X, SHOP_Y, SHOP_Z);
 
-        // Periodic verification (1s) when near Benny's: activates interior & recovers from save reloads
+        // Passive interior activation only (never calls ON_ENTER_MP or changeset swaps in a loop)
         if (distToShop < 120.0f) {
-            if (now >= nextMapVerifyAt) {
-                nextMapVerifyAt = now + 1000;
+            if (now >= nextInteriorCheckAt) {
+                nextInteriorCheckAt = now + 1000;
                 int id = ProbeBennysInterior();
-                if (id != 0) {
-                    if (!interiorActivated || interiorId != id) {
-                        ActivateInterior(id);
-                    }
-                } else if (distToShop < 60.0f) {
-                    // Save reload or mission cleanup unloaded MP maps; restore cleanly
-                    Nat::SET_INSTANCE_PRIORITY_MODE(1);
-                    Nat::ON_ENTER_MP();
-                    RequestAllBennysIpls();
+                if (id != 0 && (!interiorActivated || interiorId != id)) {
+                    ActivateInterior(id);
                 }
             }
         } else if (distToShop > 200.0f && interiorPinned && Nat::IS_VALID_INTERIOR(interiorId)) {
