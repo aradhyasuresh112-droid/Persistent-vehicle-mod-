@@ -1,4 +1,3 @@
-```cpp
 /*
     Benny's Original Motor Works - Single Player (.asi)
     Single-file ScriptHookV C++ implementation (script.cpp)
@@ -2225,4 +2224,3 @@ void ScriptMain() {
         WAIT(0);
     }
 }
-```
