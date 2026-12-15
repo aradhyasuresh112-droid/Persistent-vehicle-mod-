@@ -1063,6 +1063,11 @@ static void DoUnsave(const Vector3& pp) {
 // INPUT (hold E = save, hold Q = unsave)
 // ============================================================================
 
+static void ResetHolds() {
+    g_eStart = g_qStart = 0;
+    g_eFired = g_qFired = false;
+}
+
 static void HandleInput(DWORD now, Ped ped, Player pl) {
     if (!N::IsPlayerControlOn(pl) || !N::IsPedOnFoot(ped) || N::IsPedInAnyVehicle(ped, FALSE) ||
         N::IsPauseMenuActive() || N::IsCutsceneActive()) {
