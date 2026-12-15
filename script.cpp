@@ -1062,25 +1062,42 @@ static void DoUnsave(const Vector3& pp) {
 // ============================================================================
 // INPUT (hold E = save, hold Q = unsave)
 // ============================================================================
-static void ResetHolds() { g_eStart = g_qStart = 0; g_eFired = g_qFired = false; }
 
 static void HandleInput(DWORD now, Ped ped, Player pl) {
     if (!N::IsPlayerControlOn(pl) || !N::IsPedOnFoot(ped) || N::IsPedInAnyVehicle(ped, FALSE) ||
-        N::IsPauseMenuActive() || N::IsCutsceneActive()) { ResetHolds(); return; }
+        N::IsPauseMenuActive() || N::IsCutsceneActive()) {
+        ResetHolds();
+        return;
+    }
 
-    if (g_nearIdx >= 0) N::DisableControlAction(0, 44, TRUE);                // Q is "take cover": don't, while unsaving
+    if (g_nearIdx >= 0)
+        N::DisableControlAction(0, 44, TRUE);
 
     Vector3 pp = N::GetEntityCoords(ped, TRUE);
 
-    if (N::IsControlPressed(0, 51)) {                                         // E
+    // HOLD E = SAVE / UPDATE
+    if (GetAsyncKeyState('E') & 0x8000) {
         if (g_eStart == 0) g_eStart = now;
-        else if (!g_eFired && now - g_eStart >= Cfg::kHoldMs) { g_eFired = true; DoSave(ped, pp); }
-    } else { g_eStart = 0; g_eFired = false; }
+        else if (!g_eFired && now - g_eStart >= Cfg::kHoldMs) {
+            g_eFired = true;
+            DoSave(ped, pp);
+        }
+    } else {
+        g_eStart = 0;
+        g_eFired = false;
+    }
 
-    if (g_nearIdx >= 0 && N::IsDisabledControlPressed(0, 44)) {               // Q
+    // HOLD Q = UNSAVE
+    if (g_nearIdx >= 0 && (GetAsyncKeyState('Q') & 0x8000)) {
         if (g_qStart == 0) g_qStart = now;
-        else if (!g_qFired && now - g_qStart >= Cfg::kHoldMs) { g_qFired = true; DoUnsave(pp); }
-    } else { g_qStart = 0; g_qFired = false; }
+        else if (!g_qFired && now - g_qStart >= Cfg::kHoldMs) {
+            g_qFired = true;
+            DoUnsave(pp);
+        }
+    } else {
+        g_qStart = 0;
+        g_qFired = false;
+    }
 }
 
 // ============================================================================
