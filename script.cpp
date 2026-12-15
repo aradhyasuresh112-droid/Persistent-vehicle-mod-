@@ -942,7 +942,7 @@ static void SlowTick(DWORD now, const Vector3& pp, Vehicle playerVeh) {
             if (r.leftAt < 0) r.leftAt = gm;
             int64_t away = gm - r.leftAt;
             if (away < 0) { r.leftAt = gm; away = 0; }                 // the clock was set back
-            if (away >= (int64_t)Cfg::kReturnToDefaultGameHours * 60 && dVeh > 100.0f && !AnyPedInVehicle(r.veh)) {
+            if (away >= (int64_t)Cfg::kReturnToDefaultHours * 60 && dVeh > 100.0f && !AnyPedInVehicle(r.veh)) {
                 Log("[World] " + r.id + " returned to its saved spot after " + std::to_string((long long)(away / 60)) + " game hours.");
                 DeleteVehOf(r);                                        // respawns at the saved spot when you are near it
             }
