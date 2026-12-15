@@ -823,7 +823,7 @@ static void AdvanceSpawn(Rec& r, DWORD now, const Vector3& pp) {
     if (!ValidVeh(r)) { r.veh = 0; r.stage = 0; return; }
     if (d > Cfg::kSpawnRadius + 150.0f) { DeleteVehOf(r); return; }          // never reached the ground and you left: try again later
     N::RequestCollisionAtCoord(r.x, r.y, r.z);
-    if (N::HasCollisionLoadedAroundEntity(r.veh) || d < 30.0f) {             // within 30 m the ground is always loaded
+    if (N::HasCollisionLoadedAroundEntity(r.veh) || d < 300.0f) {             // within 30 m the ground is always loaded
         N::SetVehicleOnGroundProperly(r.veh);
         N::FreezeEntityPosition(r.veh, FALSE);
         VehData actual;
