@@ -1,2287 +1,2081 @@
-/*
-    Benny's Original Motor Works - Single Player (.asi)
-    Single-file ScriptHookV C++ implementation (script.cpp)
-    - Loads Benny's interior, graffiti, props & all 7 Lowrider IPLs from GTA V game files (no .oiv, no .ini)
-    - Incorporates Benny's dual-probe interior activation & BennysMapLoader-style garage door recovery
-    - Uses canonical ScriptHookV native hashes via invoke<> for universal SDK & game-version compatibility
-    - Full Benny's vehicle conversions (30+ vehicles) + all Benny's & LSC mod categories + live preview cameras
-    License: GPL-3.0
-*/
-
+// ============================================================================
+// BENNY'S ORIGINAL MOTOR WORKS - SINGLE PLAYER   (ScriptHookV .asi)
+//
+// Single-file rewrite for the Persistent-vehicle-mod- SDK layout.
+// LICENSE: GNU General Public License v3.0.
+// The map loader (namespace Lr) is a C++ port of Loader.cs / LegacyWorkshopLoader.cs from
+// BennysMotorworksRevamped by Nochala (https://github.com/Nochala/BennysMotorworksRevamped,
+// GPL-3.0). That makes this whole file a derivative work under GPL-3.0: if you distribute the
+// .asi you must also distribute this source under GPL-3.0 and keep this notice.
+// The shop/menu code is original. No images, logos or other assets are used.
+//
+// MAP LOADING (no .oiv, no extra files) - tiers, tried in order until Benny's interior exists:
+//   B  verified-build patch: ONLY on the exact game executables listed in Lr::TryVerifiedBuild.
+//      Registers just the Lowriders workshop change-set for story mode (no other Online map).
+//      Every code region is SHA-256 checked first; on any mismatch nothing is written.
+//   A  IPL requests (native only, Legacy builds >= 350): the author reports this works on older builds.
+//   C  ON_ENTER_MP (native only, any build): loads ALL Online map content. Last resort.
+//   If the bennys_sp DLC is installed, or Benny's is already registered, no tier runs.
+//   Supporting a NEW build in tier B needs per-build addresses that can only be derived from that
+//   build's executable; until then that build falls through to tier A / C.
+//   F9 restarts the loader, F10 prints a diagnostic (see BennysSP.log).
+//
+// NO .ini - settings are the constants in namespace Cfg below (edit + rebuild).
+// The only file written is BennysSP.log next to GTA5.exe (Cfg::kLog = false stops it).
+// F10 = diagnostic near the shop, F9 = request the map again.
+// ============================================================================
+#define NOMINMAX
 #include "script.h"
+#include "main.h"
+#include "natives.h"
+#include "nativeCaller.h"
+#include "types.h"
 
-// Ensure ScriptHookV SDK types/invoke are always included even when script.h only declares ScriptMain()
-#if defined(__has_include)
-#  if __has_include("natives.h")
-#    include "natives.h"
-#  elif __has_include("inc/natives.h")
-#    include "inc/natives.h"
-#  elif __has_include("main.h")
-#    include "main.h"
-#  elif __has_include("inc/main.h")
-#    include "inc/main.h"
-#  endif
-#else
-#  include "natives.h"
-#endif
-
-#include <algorithm>
+#include <windows.h>
+#include <fstream>
+#include <vector>
+#include <string>
+#include <map>
 #include <cmath>
-#include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <string>
-#include <vector>
+#include <cctype>
+#include <climits>
+#include <cstdint>
+#include <cstdlib>
+#include <winver.h>
+#include <bcrypt.h>
+#ifdef _MSC_VER
+#include <intrin.h>
+#pragma comment(lib, "bcrypt.lib")
+#pragma comment(lib, "version.lib")
+#endif
+#include <algorithm>
 
 // ============================================================================
-// 1. UNIVERSAL NATIVE WRAPPERS (Zero natives.h namespace/version dependency)
+// SAFE VECTOR HELPER (ScriptHookV Vector3 has DWORD padding)
 // ============================================================================
-namespace Nat {
-
-// DLC, IPL & Map Loading
-inline void ON_ENTER_MP() { invoke<Void>(0x0888C3502DBBEEF5); }
-inline BOOL GET_IS_LOADING_SCREEN_ACTIVE() { return invoke<BOOL>(0x10D0A8F259E93EC9); }
-inline void SET_INSTANCE_PRIORITY_MODE(int mode) { invoke<Void>(0x9BAE5AD2508DF078, mode); }
-inline void EXECUTE_CONTENT_CHANGESET_GROUP_FOR_ALL(Hash hash) { invoke<Void>(0x6BEDF5769AC2DC07, hash); }
-inline void REVERT_CONTENT_CHANGESET_GROUP_FOR_ALL(Hash hash) { invoke<Void>(0x3C1978285B036B25, hash); }
-inline void REQUEST_IPL(const char* iplName) { invoke<Void>(0x41B4893843BBDB74, iplName); }
-inline BOOL IS_IPL_ACTIVE(const char* iplName) { return invoke<BOOL>(0x88A741E44A2B3495, iplName); }
-
-// Streaming
-inline void REQUEST_MODEL(Hash model) { invoke<Void>(0x963D27A58DF860AC, model); }
-inline BOOL HAS_MODEL_LOADED(Hash model) { return invoke<BOOL>(0x98A4EB5D89A0C952, model); }
-inline void SET_MODEL_AS_NO_LONGER_NEEDED(Hash model) { invoke<Void>(0xE532F5D78798DAAB, model); }
-inline BOOL IS_MODEL_IN_CDIMAGE(Hash model) { return invoke<BOOL>(0x35B9E0803292B641, model); }
-inline BOOL IS_MODEL_VALID(Hash model) { return invoke<BOOL>(0xC0296A2EDF545E92, model); }
-inline BOOL IS_PLAYER_SWITCH_IN_PROGRESS() { return invoke<BOOL>(0xD9D2CFFF49FAB35F); }
-
-// Interior
-inline int GET_INTERIOR_AT_COORDS(float x, float y, float z) { return invoke<int>(0xB0F7F8663821D9C3, x, y, z); }
-inline BOOL IS_VALID_INTERIOR(int interiorId) { return invoke<BOOL>(0x26B0E73D7EAAF4D3, interiorId); }
-inline void DISABLE_INTERIOR(int interiorId, BOOL toggle) { invoke<Void>(0x6170941419D7D8EC, interiorId, toggle); }
-inline void SET_INTERIOR_ACTIVE(int interiorId, BOOL active) { invoke<Void>(0xE37B76C387BE28ED, interiorId, active); }
-inline void PIN_INTERIOR_IN_MEMORY(int interiorId) { invoke<Void>(0x2CA429C029CCF247, interiorId); }
-inline void UNPIN_INTERIOR(int interiorId) { invoke<Void>(0x261CCE7EED010641, interiorId); }
-inline void REFRESH_INTERIOR(int interiorId) { invoke<Void>(0x41F37C3427C75AE0, interiorId); }
-inline BOOL IS_INTERIOR_READY(int interiorId) { return invoke<BOOL>(0x6726BDCCC1932F0E, interiorId); }
-
-// Door System (BennysMapLoader-verified recovery sequence)
-inline void SET_LOCKED_UNSTREAMED_IN_DOOR_OF_TYPE(Hash modelHash, float x, float y, float z, BOOL locked, float xRot, float yRot, float zRot) {
-    invoke<Void>(0x9B12F9A24FABEDB0, modelHash, x, y, z, locked, xRot, yRot, zRot);
+static inline Vector3 MakeVec3(float x, float y, float z) {
+    Vector3 v{};
+    v.x = x;
+    v.y = y;
+    v.z = z;
+    return v;
 }
-inline BOOL DOOR_SYSTEM_FIND_EXISTING_DOOR(float x, float y, float z, Hash modelHash, Hash* doorOut) {
-    return invoke<BOOL>(0x589F80B325CC82C5, x, y, z, modelHash, doorOut);
-}
-inline BOOL DOOR_SYSTEM_GET_IS_PHYSICS_LOADED(Hash doorHash) {
-    return invoke<BOOL>(0xDF97CDD4FC08FD34, doorHash);
-}
-inline void ADD_DOOR_TO_SYSTEM(Hash doorHash, Hash modelHash, float x, float y, float z, BOOL p5, BOOL scriptDoor, BOOL isLocal) {
-    invoke<Void>(0x6F8838D03D1DC226, doorHash, modelHash, x, y, z, p5, scriptDoor, isLocal);
-}
-inline BOOL IS_DOOR_REGISTERED_WITH_SYSTEM(Hash doorHash) { return invoke<BOOL>(0xC153C43EA202C8C1, doorHash); }
-inline void DOOR_SYSTEM_SET_DOOR_STATE(Hash doorHash, int state, BOOL requestDoor, BOOL forceUpdate) {
-    invoke<Void>(0x6BAB9442830C7F53, doorHash, state, requestDoor, forceUpdate);
-}
-inline void DOOR_SYSTEM_SET_OPEN_RATIO(Hash doorHash, float ajar, BOOL requestDoor, BOOL forceUpdate) {
-    invoke<Void>(0xB6E6FBA95C7324AC, doorHash, ajar, requestDoor, forceUpdate);
-}
-inline void DOOR_SYSTEM_SET_AUTOMATIC_DISTANCE(Hash doorHash, float dist, BOOL requestDoor, BOOL forceUpdate) {
-    invoke<Void>(0x9BA001CB45CBF627, doorHash, dist, requestDoor, forceUpdate);
-}
-inline void DOOR_SYSTEM_SET_HOLD_OPEN(Hash doorHash, BOOL toggle) {
-    invoke<Void>(0xD9B71952F78A2640, doorHash, toggle);
-}
-
-// Misc
-inline Hash GET_HASH_KEY(const char* str) { return invoke<Hash>(0xD24D37CC275948CC, str); }
-inline int GET_GAME_TIMER() { return invoke<int>(0x9CD27B0045628463); }
-
-// Player & Ped
-inline Player PLAYER_ID() { return invoke<Player>(0x4F8644AF03D0E0D6); }
-inline Ped PLAYER_PED_ID() { return invoke<Ped>(0xD80958FC74E988A6); }
-inline BOOL IS_PLAYER_PLAYING(Player player) { return invoke<BOOL>(0x5E9564D8246B909A, player); }
-inline void CLEAR_PLAYER_WANTED_LEVEL(Player player) { invoke<Void>(0xB302540597885499, player); }
-inline BOOL IS_PED_IN_ANY_VEHICLE(Ped ped, BOOL atGetIn) { return invoke<BOOL>(0x997ABD671D25CA0B, ped, atGetIn); }
-inline Vehicle GET_VEHICLE_PED_IS_IN(Ped ped, BOOL lastVehicle) { return invoke<Vehicle>(0x9A9112A0FE9A4713, ped, lastVehicle); }
-inline void SET_PED_INTO_VEHICLE(Ped ped, Vehicle veh, int seatIndex) { invoke<Void>(0xF75B0D629E1C063D, ped, veh, seatIndex); }
-
-// Entity
-inline BOOL DOES_ENTITY_EXIST(Entity e) { return invoke<BOOL>(0x7239B21A38F536BA, e); }
-inline BOOL IS_ENTITY_DEAD(Entity e) { return invoke<BOOL>(0x5F9532F3B5CC2551, e, FALSE); }
-inline Vector3 GET_ENTITY_COORDS(Entity e, BOOL alive) { return invoke<Vector3>(0x3FEF770D40960D5A, e, alive); }
-inline void SET_ENTITY_COORDS(Entity e, float x, float y, float z, BOOL xAxis, BOOL yAxis, BOOL zAxis, BOOL clearArea) {
-    invoke<Void>(0x06843DA7060A026B, e, x, y, z, xAxis, yAxis, zAxis, clearArea);
-}
-inline float GET_ENTITY_HEADING(Entity e) { return invoke<float>(0xE83D4F9BA2A38914, e); }
-inline void SET_ENTITY_HEADING(Entity e, float heading) { invoke<Void>(0x8E2530AA8ADA980E, e, heading); }
-inline Hash GET_ENTITY_MODEL(Entity e) { return invoke<Hash>(0x9F47B058362C84B5, e); }
-inline void FREEZE_ENTITY_POSITION(Entity e, BOOL toggle) { invoke<Void>(0x428CA6DBD1094446, e, toggle); }
-inline float GET_ENTITY_SPEED(Entity e) { return invoke<float>(0xD5037BA82E12416F, e); }
-inline Vector3 GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS(Entity e, float ox, float oy, float oz) {
-    return invoke<Vector3>(0x1899F328B0E12848, e, ox, oy, oz);
-}
-inline void SET_ENTITY_AS_MISSION_ENTITY(Entity e, BOOL p1, BOOL p2) { invoke<Void>(0xAD738C3085FE7E11, e, p1, p2); }
-
-// Vehicle
-inline Vehicle CREATE_VEHICLE(Hash model, float x, float y, float z, float heading, BOOL isNetwork, BOOL netMission) {
-    return invoke<Vehicle>(0xAF35D0D2583051B0, model, x, y, z, heading, isNetwork, netMission, FALSE);
-}
-inline void DELETE_VEHICLE(Vehicle* veh) { invoke<Void>(0xEA386986E786A54F, veh); }
-inline Ped GET_PED_IN_VEHICLE_SEAT(Vehicle veh, int seat) { return invoke<Ped>(0xBB40DD2270B65366, veh, seat, FALSE); }
-inline BOOL SET_VEHICLE_ON_GROUND_PROPERLY(Vehicle veh) { return invoke<BOOL>(0x49733E92263139D1, veh, 5.0f); }
-inline void SET_VEHICLE_FIXED(Vehicle veh) { invoke<Void>(0x115722B1B9C14C1C, veh); }
-inline void SET_VEHICLE_DEFORMATION_FIXED(Vehicle veh) { invoke<Void>(0x953DA1E1B12C0491, veh); }
-inline void SET_VEHICLE_DIRT_LEVEL(Vehicle veh, float level) { invoke<Void>(0x79D3B596FE44EE8B, veh, level); }
-inline BOOL IS_VEHICLE_DAMAGED(Vehicle veh) { return invoke<BOOL>(0xBCDC5017D3CE1E9E, veh); }
-inline float GET_VEHICLE_ENGINE_HEALTH(Vehicle veh) { return invoke<float>(0xC45D23BAF168AAB8, veh); }
-inline float GET_VEHICLE_BODY_HEALTH(Vehicle veh) { return invoke<float>(0xF271147EB7B40F12, veh); }
-inline void SET_VEHICLE_ENGINE_ON(Vehicle veh, BOOL val, BOOL instant, BOOL disableAutoStart) {
-    invoke<Void>(0x2497C4717C8B881E, veh, val, instant, disableAutoStart);
-}
-inline void SET_VEHICLE_LIGHTS(Vehicle veh, int state) { invoke<Void>(0x34E710FF01247C5A, veh, state); }
-inline void SET_VEHICLE_FORWARD_SPEED(Vehicle veh, float speed) { invoke<Void>(0xAB54A438726D25D5, veh, speed); }
-inline void SET_VEHICLE_MOD_KIT(Vehicle veh, int modKit) { invoke<Void>(0x1F2AA07F00B3217A, veh, modKit); }
-inline int GET_NUM_VEHICLE_MODS(Vehicle veh, int modType) { return invoke<int>(0xE38E9162A2500646, veh, modType); }
-inline int GET_VEHICLE_MOD(Vehicle veh, int modType) { return invoke<int>(0x772960298DA26FDB, veh, modType); }
-inline void SET_VEHICLE_MOD(Vehicle veh, int modType, int modIndex, BOOL customTires) {
-    invoke<Void>(0x6AF0636DDEDCB6DD, veh, modType, modIndex, customTires);
-}
-inline void REMOVE_VEHICLE_MOD(Vehicle veh, int modType) { invoke<Void>(0x92D619E420858204, veh, modType); }
-inline const char* GET_MOD_TEXT_LABEL(Vehicle veh, int modType, int modValue) {
-    return invoke<const char*>(0x8935624F8C5592CC, veh, modType, modValue);
-}
-inline BOOL IS_TOGGLE_MOD_ON(Vehicle veh, int modType) { return invoke<BOOL>(0x84B233A8C8FC8AE7, veh, modType); }
-inline void TOGGLE_VEHICLE_MOD(Vehicle veh, int modType, BOOL toggle) { invoke<Void>(0x2A1F4F37F95BAD08, veh, modType, toggle); }
-inline BOOL GET_VEHICLE_MOD_VARIATION(Vehicle veh, int modType) { return invoke<BOOL>(0xB3924ECD70E095DC, veh, modType); }
-inline int GET_VEHICLE_WHEEL_TYPE(Vehicle veh) { return invoke<int>(0xB3ED1BFB4BE636DC, veh); }
-inline void SET_VEHICLE_WHEEL_TYPE(Vehicle veh, int wheelType) { invoke<Void>(0x487EB21CC7295BA1, veh, wheelType); }
-inline BOOL GET_VEHICLE_TYRES_CAN_BURST(Vehicle veh) { return invoke<BOOL>(0x678B9BB8C3F58FEB, veh); }
-inline void SET_VEHICLE_TYRES_CAN_BURST(Vehicle veh, BOOL toggle) { invoke<Void>(0xEB9DC3C7D8596C46, veh, toggle); }
-inline void GET_VEHICLE_TYRE_SMOKE_COLOR(Vehicle veh, int* r, int* g, int* b) {
-    invoke<Void>(0xB635392A4938B3C3, veh, r, g, b);
-}
-inline void SET_VEHICLE_TYRE_SMOKE_COLOR(Vehicle veh, int r, int g, int b) {
-    invoke<Void>(0xB5BA80F839791C0F, veh, r, g, b);
-}
-inline void GET_VEHICLE_COLOURS(Vehicle veh, int* primary, int* secondary) {
-    invoke<Void>(0xA19435F193E081AC, veh, primary, secondary);
-}
-inline void SET_VEHICLE_COLOURS(Vehicle veh, int primary, int secondary) {
-    invoke<Void>(0x4F1D4BE3A7F24601, veh, primary, secondary);
-}
-inline void GET_VEHICLE_EXTRA_COLOURS(Vehicle veh, int* pearlescent, int* wheel) {
-    invoke<Void>(0x3BC4245933A166F7, veh, pearlescent, wheel);
-}
-inline void SET_VEHICLE_EXTRA_COLOURS(Vehicle veh, int pearlescent, int wheel) {
-    invoke<Void>(0x2036F561ADD12E33, veh, pearlescent, wheel);
-}
-inline void GET_VEHICLE_EXTRA_COLOUR_5(Vehicle veh, int* color) { invoke<Void>(0x7D1464D472D32136, veh, color); }
-inline void SET_VEHICLE_EXTRA_COLOUR_5(Vehicle veh, int color) { invoke<Void>(0xF40DD601A65F7F19, veh, color); }
-inline void GET_VEHICLE_EXTRA_COLOUR_6(Vehicle veh, int* color) { invoke<Void>(0xB7635E80A5C31BFF, veh, color); }
-inline void SET_VEHICLE_EXTRA_COLOUR_6(Vehicle veh, int color) { invoke<Void>(0x6089CDF6A57F326C, veh, color); }
-inline int GET_VEHICLE_WINDOW_TINT(Vehicle veh) { return invoke<int>(0x0EE21293DAD47C95, veh); }
-inline void SET_VEHICLE_WINDOW_TINT(Vehicle veh, int tint) { invoke<Void>(0x57C51E6BAD752696, veh, tint); }
-inline int GET_VEHICLE_NUMBER_PLATE_TEXT_INDEX(Vehicle veh) { return invoke<int>(0xF11BC2DD9A3E7195, veh); }
-inline void SET_VEHICLE_NUMBER_PLATE_TEXT_INDEX(Vehicle veh, int index) { invoke<Void>(0x9088EB5A43FFB0A1, veh, index); }
-inline const char* GET_VEHICLE_NUMBER_PLATE_TEXT(Vehicle veh) { return invoke<const char*>(0x7CE1CCB9B293020E, veh); }
-inline void SET_VEHICLE_NUMBER_PLATE_TEXT(Vehicle veh, const char* text) { invoke<Void>(0x95A88F0B409CDA47, veh, text); }
-inline int GET_VEHICLE_LIVERY(Vehicle veh) { return invoke<int>(0x2BB9230590DA5E8A, veh); }
-inline void SET_VEHICLE_LIVERY(Vehicle veh, int livery) { invoke<Void>(0x60BF608F1B8CD1B6, veh, livery); }
-inline int GET_VEHICLE_LIVERY_COUNT(Vehicle veh) { return invoke<int>(0x87B63E25A529D526, veh); }
-inline BOOL IS_VEHICLE_NEON_LIGHT_ENABLED(Vehicle veh, int index) { return invoke<BOOL>(0x8C4B92553E4766A5, veh, index); }
-inline void SET_VEHICLE_NEON_LIGHT_ENABLED(Vehicle veh, int index, BOOL toggle) {
-    invoke<Void>(0x2AA720E4287BF269, veh, index, toggle);
-}
-inline void GET_VEHICLE_NEON_LIGHTS_COLOUR(Vehicle veh, int* r, int* g, int* b) {
-    invoke<Void>(0x7619EEE8C886757F, veh, r, g, b);
-}
-inline void SET_VEHICLE_NEON_LIGHTS_COLOUR(Vehicle veh, int r, int g, int b) {
-    invoke<Void>(0x8E0A582209A62695, veh, r, g, b);
-}
-inline int GET_VEHICLE_XENON_LIGHTS_COLOR(Vehicle veh) { return invoke<int>(0x3DFF319A831E0CDB, veh); }
-inline void SET_VEHICLE_XENON_LIGHTS_COLOR(Vehicle veh, int colorIndex) { invoke<Void>(0xE41033B25D003A07, veh, colorIndex); }
-inline void SET_VEHICLE_DOOR_OPEN(Vehicle veh, int doorIndex, BOOL loose, BOOL openInstantly) {
-    invoke<Void>(0x7C65DAC73C35C862, veh, doorIndex, loose, openInstantly);
-}
-inline void SET_VEHICLE_DOOR_SHUT(Vehicle veh, int doorIndex, BOOL closeInstantly) {
-    invoke<Void>(0x93D9BD300D7789E5, veh, doorIndex, closeInstantly);
-}
-inline void SET_VEHICLE_DOORS_SHUT(Vehicle veh, BOOL closeInstantly) { invoke<Void>(0x781B3D62BB013EF5, veh, closeInstantly); }
-inline float GET_VEHICLE_DOOR_ANGLE_RATIO(Vehicle veh, int doorIndex) { return invoke<float>(0xFE3F9C29F7B32BD5, veh, doorIndex); }
-inline int GET_VEHICLE_CLASS(Vehicle veh) { return invoke<int>(0x29439776AAA00A62, veh); }
-inline BOOL IS_HORN_ACTIVE(Vehicle veh) { return invoke<BOOL>(0x9D6BFC12B05C6121, veh); }
-inline void START_VEHICLE_HORN(Vehicle veh, int duration, Hash mode, BOOL forever) {
-    invoke<Void>(0x9C8C6504B5B63D2C, veh, duration, mode, forever);
-}
-inline BOOL IS_THIS_MODEL_A_BIKE(Hash model) { return invoke<BOOL>(0xB50C0B0CEDC6CE84, model); }
-inline BOOL IS_THIS_MODEL_A_CAR(Hash model) { return invoke<BOOL>(0x7F6DB52EEFC96DF8, model); }
-inline BOOL IS_THIS_MODEL_A_QUADBIKE(Hash model) { return invoke<BOOL>(0x39DAC362EE65FA28, model); }
-
-// Camera
-inline Cam CREATE_CAM(const char* camName, BOOL active) { return invoke<Cam>(0xC3981DCE61D9E13F, camName, active); }
-inline void DESTROY_CAM(Cam cam, BOOL thisScriptCheck) { invoke<Void>(0x865908C81A2C22E9, cam, thisScriptCheck); }
-inline BOOL DOES_CAM_EXIST(Cam cam) { return invoke<BOOL>(0xA7A932170592B50E, cam); }
-inline void SET_CAM_COORD(Cam cam, float x, float y, float z) { invoke<Void>(0x4D41783FB745E42E, cam, x, y, z); }
-inline void POINT_CAM_AT_COORD(Cam cam, float x, float y, float z) { invoke<Void>(0xF75497BB865F0803, cam, x, y, z); }
-inline void SET_CAM_FOV(Cam cam, float fov) { invoke<Void>(0xB13C14F66A00D047, cam, fov); }
-inline void SET_CAM_ACTIVE(Cam cam, BOOL active) { invoke<Void>(0x026FB97D0A425F84, cam, active); }
-inline void RENDER_SCRIPT_CAMS(BOOL render, BOOL ease, int easeTime, BOOL p3, BOOL p4) {
-    invoke<Void>(0x07E5B515DB0636FC, render, ease, easeTime, p3, p4, 0);
-}
-
-// HUD & Blips
-inline Blip ADD_BLIP_FOR_COORD(float x, float y, float z) { return invoke<Blip>(0x5A039BB0BCA604B6, x, y, z); }
-inline void SET_BLIP_SPRITE(Blip blip, int spriteId) { invoke<Void>(0xDF735600A4696DAF, blip, spriteId); }
-inline void SET_BLIP_COLOUR(Blip blip, int colour) { invoke<Void>(0x03D7FB09E75D6B7E, blip, colour); }
-inline void SET_BLIP_AS_SHORT_RANGE(Blip blip, BOOL toggle) { invoke<Void>(0xBE8BE4FE60E27B72, blip, toggle); }
-inline void BEGIN_TEXT_COMMAND_SET_BLIP_NAME(const char* textLabel) { invoke<Void>(0xF9113A30DE5C6670, textLabel); }
-inline void ADD_TEXT_COMPONENT_SUBSTRING_PLAYER_NAME(const char* text) { invoke<Void>(0x6C188BE134E074AA, text); }
-inline void END_TEXT_COMMAND_SET_BLIP_NAME(Blip blip) { invoke<Void>(0xBC38B49BCB83BC9B, blip); }
-inline BOOL DOES_BLIP_EXIST(Blip blip) { return invoke<BOOL>(0xA6DB27D19ECBB7DA, blip); }
-inline const char* GET_LABEL_TEXT(const char* label) { return invoke<const char*>(0x7B5280EBA9840C72, label); }
-inline void SET_TEXT_FONT(int fontType) { invoke<Void>(0x66E0276CC5F6B9DA, fontType); }
-inline void SET_TEXT_SCALE(float scale, float size) { invoke<Void>(0x07C837F9A01C34C9, scale, size); }
-inline void SET_TEXT_COLOUR(int r, int g, int b, int a) { invoke<Void>(0xBE6B23FFA53FB442, r, g, b, a); }
-inline void SET_TEXT_CENTRE(BOOL align) { invoke<Void>(0xC02F4DBFB51D988B, align); }
-inline void SET_TEXT_RIGHT_JUSTIFY(BOOL toggle) { invoke<Void>(0x6B3C4650BC8BEE47, toggle); }
-inline void SET_TEXT_WRAP(float start, float end) { invoke<Void>(0x63145D9C883A1A70, start, end); }
-inline void BEGIN_TEXT_COMMAND_DISPLAY_TEXT(const char* text) { invoke<Void>(0x25FBB336DF1804CB, text); }
-inline void END_TEXT_COMMAND_DISPLAY_TEXT(float x, float y) { invoke<Void>(0xCD015E5BB0D96A57, x, y, 0); }
-inline void BEGIN_TEXT_COMMAND_DISPLAY_HELP(const char* inputType) { invoke<Void>(0x8509B634FBE7DA11, inputType); }
-inline void END_TEXT_COMMAND_DISPLAY_HELP(int shape, BOOL loop, BOOL beep, int duration) {
-    invoke<Void>(0x238FFE5C7B0498A6, shape, loop, beep, duration);
-}
-inline void BEGIN_TEXT_COMMAND_THEFEED_POST(const char* text) { invoke<Void>(0x202709F4C58A0424, text); }
-inline int END_TEXT_COMMAND_THEFEED_POST_TICKER(BOOL isImportant, BOOL bHasTokens) {
-    return invoke<int>(0x2ED7843F8F801023, isImportant, bHasTokens);
-}
-inline void HIDE_HUD_AND_RADAR_THIS_FRAME() { invoke<Void>(0x719FF505F097FD20); }
-
-// Graphics
-inline void DRAW_RECT(float x, float y, float w, float h, int r, int g, int b, int a) {
-    invoke<Void>(0x3A618A217E5154F0, x, y, w, h, r, g, b, a, FALSE);
-}
-
-// Controls / Pad
-inline void DISABLE_ALL_CONTROL_ACTIONS(int padIndex) { invoke<Void>(0x5F4B6931816E599B, padIndex); }
-inline BOOL IS_DISABLED_CONTROL_JUST_PRESSED(int padIndex, int control) { return invoke<BOOL>(0x91AEF906BCA88877, padIndex, control); }
-inline BOOL IS_DISABLED_CONTROL_PRESSED(int padIndex, int control) { return invoke<BOOL>(0xE2587F8CBBD87B1D, padIndex, control); }
-inline float GET_DISABLED_CONTROL_NORMAL(int padIndex, int control) { return invoke<float>(0x11E65974A982637C, padIndex, control); }
-
-// Audio
-inline void PLAY_SOUND_FRONTEND(int soundId, const char* audioName, const char* audioRef, BOOL p3) {
-    invoke<Void>(0x67C540AA08E4A6F5, soundId, audioName, audioRef, p3);
-}
-
-// Stats (SP Money)
-inline BOOL STAT_GET_INT(Hash statHash, int* outValue, int p2) { return invoke<BOOL>(0x767FBC2AC802EF3D, statHash, outValue, p2); }
-inline BOOL STAT_SET_INT(Hash statHash, int value, BOOL save) { return invoke<BOOL>(0xB3271D7AB655B441, statHash, value, save); }
-
-} // namespace Nat
 
 // ============================================================================
-// 2. CONSTANTS, COORDINATES & DATA TABLES
+// SETTINGS (compile-time on purpose: no .ini file)
 // ============================================================================
-namespace Bennys {
-
-// Benny's Original Motor Works (Strawberry, Los Santos) - verified from BennysMapLoader
-static const Hash  DOOR_MODEL_HASH = 0xE684E276U; // lr_prop_supermod_door_01
-static const float DOOR_X = -205.6828f;
-static const float DOOR_Y = -1310.683f;
-static const float DOOR_Z = 30.29572f;
-
-static const float REF_INT_X = -205.8687f;
-static const float REF_INT_Y = -1314.410f;
-static const float REF_INT_Z = 30.47519f;
-
-static const float BLIP_X = -205.6828f;
-static const float BLIP_Y = -1310.683f;
-static const float BLIP_Z = 31.29572f;
-
-static const float SHOP_X = -211.7980f;
-static const float SHOP_Y = -1324.292f;
-static const float SHOP_Z = 30.37535f;
-static const float SHOP_HEADING = 180.0f;
-
-static const float EXIT_X = -205.6828f;
-static const float EXIT_Y = -1303.500f;
-static const float EXIT_Z = 31.29572f;
-static const float EXIT_HEADING = 0.0f;
-
-// Content changeset group hashes (Rockstar fm_deathmatch_creator / fm_race_creator swap)
-static const Hash GROUP_MAP_SP_HASH = 0x578F99E2U; // GROUP_MAP_SP
-static const Hash GROUP_MAP_HASH    = 0xBCC89179U; // GROUP_MAP (contains MPLOWRIDER_GTA5_CITYE_SCENTRAL_01)
-
-// Exact 7 Lowrider IPLs for Benny's exterior, graffiti, signage, props & MLO interior
-static const char* BENNYS_PRIMARY_IPL = "lr_sc1_02_interior_0_supermod_int_milo_";
-static const char* BENNYS_LOWRIDER_IPLS[] = {
-    "lr_sc1_02",
-    "lr_sc1_02_critical_0",
-    "lr_sc1_02_interior_0_supermod_int_milo_",
-    "lr_sc1_02_long_0",
-    "lr_sc1_02_strm_0",
-    "lr_sc1_rd_critical_0",
-    "lr_sc1_rd_long_0"
-};
-
-// GTA V Vehicle Mod Types
-enum ModType : int {
-    MOD_SPOILER = 0,
-    MOD_FRONTBUMPER = 1,
-    MOD_REARBUMPER = 2,
-    MOD_SIDESKIRT = 3,
-    MOD_EXHAUST = 4,
-    MOD_FRAME = 5,
-    MOD_GRILLE = 6,
-    MOD_HOOD = 7,
-    MOD_FENDER = 8,
-    MOD_RIGHTFENDER = 9,
-    MOD_ROOF = 10,
-    MOD_ENGINE = 11,
-    MOD_BRAKES = 12,
-    MOD_TRANSMISSION = 13,
-    MOD_HORNS = 14,
-    MOD_SUSPENSION = 15,
-    MOD_ARMOR = 16,
-    MOD_TURBO = 18,
-    MOD_TIRESMOKE = 20,
-    MOD_XENON = 22,
-    MOD_FRONTWHEELS = 23,
-    MOD_BACKWHEELS = 24,
-    MOD_PLATEHOLDER = 25,
-    MOD_VANITYPLATES = 26,
-    MOD_TRIMDESIGN = 27,
-    MOD_ORNAMENTS = 28,
-    MOD_DASHBOARD = 29,
-    MOD_DIALDESIGN = 30,
-    MOD_DOORSPEAKERS = 31,
-    MOD_SEATS = 32,
-    MOD_STEERINGWHEELS = 33,
-    MOD_SHIFTERLEVERS = 34,
-    MOD_PLAQUES = 35,
-    MOD_SPEAKERS = 36,
-    MOD_TRUNK = 37,
-    MOD_HYDRAULICS = 38,
-    MOD_ENGINEBLOCK = 39,
-    MOD_AIRFILTER = 40,
-    MOD_STRUTS = 41,
-    MOD_ARCHCOVER = 42,
-    MOD_AERIALS = 43,
-    MOD_TRIM = 44,
-    MOD_TANK = 45,
-    MOD_WINDOWS = 46,
-    MOD_LIVERY = 48
-};
-
-struct ColorEntry {
-    const char* name;
-    int id;
-    int price;
-};
-
-static const ColorEntry COLORS_CLASSIC[] = {
-    {"Black", 0, 500}, {"Graphite", 1, 500}, {"Black Steel", 2, 500}, {"Dark Steel", 3, 500},
-    {"Silver", 4, 500}, {"Bluish Silver", 5, 500}, {"Rolled Steel", 6, 500}, {"Shadow Silver", 7, 500},
-    {"Stone Silver", 8, 500}, {"Midnight Silver", 9, 500}, {"Cast Iron Silver", 10, 500}, {"Anthracite Black", 11, 500},
-    {"Red", 27, 750}, {"Torino Red", 28, 750}, {"Formula Red", 29, 750}, {"Lava Red", 150, 800},
-    {"Blaze Red", 30, 750}, {"Grace Red", 31, 750}, {"Garnet Red", 32, 750}, {"Sunset Red", 33, 750},
-    {"Cabernet Red", 34, 750}, {"Wine Red", 143, 800}, {"Candy Red", 35, 800}, {"Hot Pink", 135, 900},
-    {"Pfister Pink", 137, 900}, {"Salmon Pink", 136, 900}, {"Sunrise Orange", 36, 750}, {"Orange", 38, 750},
-    {"Bright Orange", 138, 850}, {"Gold", 99, 1000}, {"Bronze", 90, 750}, {"Yellow", 88, 750},
-    {"Race Yellow", 89, 750}, {"Dew Yellow", 91, 750}, {"Dark Green", 49, 750}, {"Racing Green", 50, 750},
-    {"Sea Green", 51, 750}, {"Olive Green", 52, 750}, {"Bright Green", 53, 750}, {"Gasoline Green", 54, 750},
-    {"Lime Green", 92, 850}, {"Midnight Blue", 141, 800}, {"Galaxy Blue", 61, 750}, {"Dark Blue", 62, 750},
-    {"Saxon Blue", 63, 750}, {"Blue", 64, 750}, {"Mariner Blue", 65, 750}, {"Harbor Blue", 66, 750},
-    {"Diamond Blue", 67, 800}, {"Surf Blue", 68, 800}, {"Nautical Blue", 69, 750}, {"Racing Blue", 73, 800},
-    {"Ultra Blue", 70, 850}, {"Light Blue", 74, 750}, {"Chocolate Brown", 96, 650}, {"Bison Brown", 101, 650},
-    {"Creek Brown", 95, 650}, {"Feltzer Brown", 94, 650}, {"Maple Brown", 97, 650}, {"Beechwood Brown", 103, 650},
-    {"Sienna Brown", 104, 650}, {"Saddle Brown", 98, 650}, {"Moss Brown", 100, 650}, {"Woodbeech Brown", 102, 650},
-    {"Straw Brown", 99, 650}, {"Sandy Brown", 105, 650}, {"Bleached Brown", 106, 650}, {"Schafter Purple", 71, 850},
-    {"Spinnaker Purple", 72, 850}, {"Midnight Purple", 142, 900}, {"Bright Purple", 145, 950}, {"Cream", 107, 650},
-    {"Ice White", 111, 750}, {"Frost White", 112, 750}
-};
-
-static const ColorEntry COLORS_MATTE[] = {
-    {"Matte Black", 12, 1200}, {"Matte Gray", 13, 1200}, {"Matte Light Gray", 14, 1200},
-    {"Matte Ice White", 131, 1350}, {"Matte Blue", 83, 1350}, {"Matte Dark Blue", 82, 1350},
-    {"Matte Midnight Blue", 84, 1350}, {"Matte Midnight Purple", 149, 1500}, {"Matte Schafter Purple", 148, 1500},
-    {"Matte Red", 39, 1350}, {"Matte Dark Red", 40, 1350}, {"Matte Orange", 41, 1350},
-    {"Matte Yellow", 42, 1350}, {"Matte Lime Green", 55, 1350}, {"Matte Green", 128, 1350},
-    {"Matte Forest Green", 151, 1350}, {"Matte Foliage Green", 155, 1350}, {"Matte Olive Drab", 152, 1350},
-    {"Matte Dark Earth", 153, 1350}, {"Matte Desert Tan", 154, 1350}
-};
-
-static const ColorEntry COLORS_METALS[] = {
-    {"Brushed Steel", 117, 2500}, {"Brushed Black Steel", 118, 2800},
-    {"Brushed Aluminum", 119, 2500}, {"Pure Gold", 158, 5000},
-    {"Brushed Gold", 159, 5500}, {"Chrome", 120, 7500}
-};
-
-struct RgbEntry {
-    const char* name;
-    int r, g, b;
-    int price;
-};
-
-static const RgbEntry NEON_AND_SMOKE_COLORS[] = {
-    {"White", 222, 222, 255, 1500},
-    {"Blue", 2, 21, 255, 1500},
-    {"Electric Blue", 3, 83, 255, 1800},
-    {"Mint Green", 0, 255, 140, 1800},
-    {"Lime Green", 94, 255, 1, 1800},
-    {"Yellow", 255, 255, 0, 1500},
-    {"Golden Shower", 255, 150, 5, 1800},
-    {"Orange", 255, 62, 0, 1800},
-    {"Red", 255, 1, 1, 1500},
-    {"Pony Pink", 255, 50, 100, 2000},
-    {"Hot Pink", 255, 5, 190, 2000},
-    {"Purple", 35, 1, 255, 2000},
-    {"Blacklight", 15, 3, 255, 2500},
-    {"Black (Smoke)", 20, 20, 20, 1500}
-};
-
-struct XenonEntry {
-    const char* name;
-    int id;
-    int price;
-};
-
-static const XenonEntry XENON_COLORS[] = {
-    {"Default Xenon", -1, 0},
-    {"White", 0, 1500}, {"Blue", 1, 2000}, {"Electric Blue", 2, 2000},
-    {"Mint Green", 3, 2000}, {"Lime Green", 4, 2000}, {"Yellow", 5, 2000},
-    {"Golden Shower", 6, 2000}, {"Orange", 7, 2000}, {"Red", 8, 2500},
-    {"Pony Pink", 9, 2500}, {"Hot Pink", 10, 2500}, {"Purple", 11, 2500},
-    {"Blacklight", 12, 3000}
-};
-
-struct WheelCat {
-    const char* name;
-    int wheelType;
-};
-
-static const WheelCat WHEEL_CATEGORIES[] = {
-    {"Benny's Originals", 8},
-    {"Benny's Bespoke", 9},
-    {"Lowrider", 2},
-    {"Sport", 0},
-    {"Muscle", 1},
-    {"SUV", 3},
-    {"Offroad", 4},
-    {"Tuner", 5},
-    {"High End", 7},
-    {"Street", 11},
-    {"Track", 12},
-    {"Open Wheel", 10}
-};
-
-struct UpgradeEntry {
-    const char* baseModel;
-    const char* targetModel;
-    const char* displayName;
-    int price;
-};
-
-static const UpgradeEntry BENNYS_UPGRADES[] = {
-    {"banshee",    "banshee2",   "Bravado Banshee 900R",               565000},
-    {"brioso2",    "brioso3",    "Grotti Brioso 300 Widebody",         585000},
-    {"buccaneer",  "buccaneer2", "Albany Buccaneer Custom",            390000},
-    {"chino",      "chino2",     "Vapid Chino Custom",                 180000},
-    {"comet2",     "comet3",     "Pfister Comet Retro Custom",         645000},
-    {"diablous",   "diablous2",  "Principe Diabolus Custom",           245000},
-    {"elegy2",     "elegy",      "Annis Elegy Retro Custom",           904000},
-    {"faction",    "faction2",   "Willard Faction Custom",             335000},
-    {"faction",    "faction3",   "Willard Faction Custom Donk",        695000},
-    {"faction2",   "faction3",   "Willard Faction Custom Donk",        695000},
-    {"fcr",        "fcr2",       "Pegassi FCR 1000 Custom",            196000},
-    {"gauntlet3",  "gauntlet5",  "Bravado Gauntlet Classic Custom",    815000},
-    {"glendale",   "glendale2",  "Benefactor Glendale Custom",         520000},
-    {"italigtb",   "italigtb2",  "Progen Itali GTB Custom",            495000},
-    {"manana",     "manana2",    "Albany Manana Custom",               925000},
-    {"minivan",    "minivan2",   "Vapid Minivan Custom",               330000},
-    {"moonbeam",   "moonbeam2",  "Declasse Moonbeam Custom",           370000},
-    {"nero",       "nero2",      "Truffade Nero Custom",               605000},
-    {"peyote",     "peyote3",    "Vapid Peyote Custom",                620000},
-    {"primo",      "primo2",     "Albany Primo Custom",                400000},
-    {"sabregt",    "sabregt2",   "Declasse Sabre Turbo Custom",        490000},
-    {"sentinel3",  "sentinel4",  "Ubermacht Sentinel Classic Widebody",700000},
-    {"slamvan",    "slamvan3",   "Vapid Slamvan Custom",               415000},
-    {"specter",    "specter2",   "Dewbauchee Specter Custom",          252000},
-    {"sultan",     "sultanrs",   "Karin Sultan RS",                    795000},
-    {"tenf",       "tenf2",      "Obey 10F Widebody",                  575000},
-    {"tornado",    "tornado5",   "Declasse Tornado Custom",            375000},
-    {"tornado2",   "tornado5",   "Declasse Tornado Custom",            375000},
-    {"tornado3",   "tornado5",   "Declasse Tornado Custom",            375000},
-    {"virgo3",     "virgo2",     "Dundreary Virgo Classic Custom",     240000},
-    {"voodoo2",    "voodoo",     "Declasse Voodoo Custom",             420000},
-    {"weevil",     "weevil2",    "BF Weevil Custom",                   980000},
-    {"yosemite",   "yosemite3",  "Declasse Yosemite Rancher",          700000},
-    {"youga2",     "youga3",     "Bravado Youga Classic 4x4",         1288000}
-};
-
-static const char* HORN_NAMES[] = {
-    "Truck Horn", "Cop Horn", "Clown Horn", "Musical Horn 1", "Musical Horn 2",
-    "Musical Horn 3", "Musical Horn 4", "Musical Horn 5", "Sad Trombone",
-    "Classical Horn 1", "Classical Horn 2", "Classical Horn 3", "Classical Horn 4",
-    "Classical Horn 5", "Classical Horn 6", "Classical Horn 7",
-    "Scale - Do", "Scale - Re", "Scale - Mi", "Scale - Fa", "Scale - Sol",
-    "Scale - La", "Scale - Ti", "Scale - Do (High)",
-    "Jazz Horn 1", "Jazz Horn 2", "Jazz Horn 3", "Jazz Horn Loop",
-    "Star Spangled Banner 1", "Star Spangled Banner 2", "Star Spangled Banner 3", "Star Spangled Banner 4",
-    "Classical Horn Loop 1", "Classical Horn 8", "Classical Horn Loop 2",
-    "Halloween Loop 1", "Halloween Loop 2", "San Andreas Loop", "Liberty City Loop",
-    "Festive Loop 1", "Festive Loop 2", "Festive Loop 3"
-};
-
-static const char* PLATE_NAMES[] = {
-    "Blue on White 1", "Yellow on Black", "Yellow on Blue",
-    "Blue on White 2", "Blue on White 3", "Yankton"
-};
-
-static const char* TINT_NAMES[] = {
-    "None", "Pure Black", "Dark Smoke", "Light Smoke", "Stock", "Limo", "Green"
-};
-static const int TINT_IDS[] = { 0, 1, 2, 3, 4, 5, 6 };
+namespace Cfg {
+    static const bool  kLog                  = true;    // BennysSP.log next to GTA5.exe
+    static const bool  kUsePrices            = true;
+    static const int   kRepairCost           = 500;
+    static const int   kConvertCost          = 15000;
+    static const bool  kBlockWhenWanted      = true;
+    static const bool  kClearWantedOnRepaint = true;
+    static const bool  kAllowEmergency       = false;
+    static const bool  kAllowOversized       = false;
+    static const bool  kShowBlip             = true;
+    static const bool  kLoadMapFromGameFiles = true;    // master switch for the map loader (see header)
+    static const bool  kUseVerifiedBuildPatch = true;   // tier B: in-memory patch, only on exactly verified builds
+    static const bool  kAllowMpMapFallback   = true;    // tier C: ON_ENTER_MP as a last resort
+    static const bool  kShowUnavailable      = false;   // true = also list parts this car doesn't support, marked N/A
+    static const bool  kRequireBennysMap     = false;   // true = refuse entry unless the Benny's door prop was seen
+    static const int   kProbeSeconds         = 15;      // seconds near the shop before warning the map is missing
+    static const float kShopHeading          = 0.0f;    // degrees the car faces inside the workshop
+}
 
 // ============================================================================
-// 3. HELPER UTILITIES
+// LOGGING
 // ============================================================================
-inline float Dist3D(const Vector3& a, float bx, float by, float bz) {
-    float dx = a.x - bx;
-    float dy = a.y - by;
-    float dz = a.z - bz;
+static std::string g_logPath;
+
+static std::string ModDir() {
+    char buf[MAX_PATH] = {};
+    GetModuleFileNameA(nullptr, buf, MAX_PATH);
+    std::string s(buf);
+    size_t p = s.find_last_of("\\/");
+    return (p == std::string::npos) ? std::string() : s.substr(0, p + 1);
+}
+
+static void Log(const std::string& msg) {
+    if (!Cfg::kLog) return;
+    std::ofstream f(g_logPath.c_str(), std::ios::app);
+    if (f.is_open()) {
+        f << "[" << (unsigned long)GetTickCount() << "] " << msg << "\n";
+    }
+}
+
+// ============================================================================
+// GAME BUILD INFO (edition + version of the running executable)
+// ============================================================================
+struct ExeInfo {
+    bool ok = false, enhanced = false;
+    unsigned major = 0, minor = 0, build = 0, priv = 0;
+    std::string file;
+};
+static ExeInfo g_exe;
+// Natives added in later game builds must never be called on older ones.
+static bool g_has505 = false;    // livery2, interior/dashboard colour
+static bool g_has1604 = false;   // coloured xenon headlights
+
+static ExeInfo ReadExeInfo() {
+    ExeInfo e;
+    char path[MAX_PATH] = {};
+    GetModuleFileNameA(nullptr, path, MAX_PATH);
+    std::string full(path);
+    size_t p = full.find_last_of("\\/");
+    e.file = (p == std::string::npos) ? full : full.substr(p + 1);
+    std::string lower = e.file;
+    for (size_t i = 0; i < lower.size(); ++i) lower[i] = (char)std::tolower((unsigned char)lower[i]);
+    e.enhanced = lower.find("enhanced") != std::string::npos;
+
+    DWORD ignored = 0;
+    DWORD size = GetFileVersionInfoSizeA(path, &ignored);
+    if (size == 0) return e;
+    std::vector<char> data(size);
+    if (!GetFileVersionInfoA(path, 0, size, data.data())) return e;
+    VS_FIXEDFILEINFO* ffi = nullptr;
+    UINT len = 0;
+    if (!VerQueryValueA(data.data(), "\\", reinterpret_cast<LPVOID*>(&ffi), &len) || !ffi || len < sizeof(VS_FIXEDFILEINFO)) return e;
+    e.major = HIWORD(ffi->dwFileVersionMS);
+    e.minor = LOWORD(ffi->dwFileVersionMS);
+    e.build = HIWORD(ffi->dwFileVersionLS);
+    e.priv  = LOWORD(ffi->dwFileVersionLS);
+    e.ok = true;
+    return e;
+}
+
+// Legacy builds are numbered 1.0.<build>.x, so a minimum build compares directly.
+// Enhanced has its own numbering and ships every native used here.
+static bool BuildAtLeast(unsigned legacyBuild) {
+    return g_exe.ok && (g_exe.enhanced || g_exe.build >= legacyBuild);
+}
+
+static void InitBuildInfo() {
+    g_exe = ReadExeInfo();
+    g_has505  = BuildAtLeast(505);
+    g_has1604 = BuildAtLeast(1604);
+    char b[300];
+    std::snprintf(b, sizeof(b), "[Boot] Game: %s %s version %u.%u.%u.%u | natives >=505:%d >=1604:%d",
+                  g_exe.file.c_str(), g_exe.enhanced ? "(Enhanced)" : "(Legacy)",
+                  g_exe.major, g_exe.minor, g_exe.build, g_exe.priv, (int)g_has505, (int)g_has1604);
+    Log(b);
+}
+
+// ============================================================================
+// 64-BIT NATIVE WRAPPERS
+// Everything above the "NEW" marker is from the original file, except GET_IS_LOADING_SCREEN_ACTIVE,
+// whose hash was wrong (...E93EC3) and is now the database value (...E93EC9).
+// ============================================================================
+namespace N {
+    inline Hash GetHashKey(const char* s) { return invoke<Hash>(0xD24D37CC275948CC, s); }
+    inline Ped PlayerPedId() { return invoke<Ped>(0xD80958FC74E988A6); }
+    inline Player PlayerId() { return invoke<Player>(0x4F8644AF03D0E0D6); }
+    inline BOOL IsPlayerPlaying(Player p) { return invoke<BOOL>(0x5E9564D8246B909A, p); }
+    inline BOOL GetIsLoadingScreenActive() { return invoke<BOOL>(0x10D0A8F259E93EC9); }
+    inline BOOL DoesEntityExist(Entity e) { return invoke<BOOL>(0x7239B21A38F536BA, e); }
+    inline BOOL IsPedInAnyVehicle(Ped p, BOOL atGetIn) { return invoke<BOOL>(0x997ABD671D25CA0B, p, atGetIn); }
+    inline Vehicle GetVehiclePedIsIn(Ped p, BOOL last) { return invoke<Vehicle>(0x9A9112A0FE9A4713, p, last); }
+    inline Ped GetPedInVehicleSeat(Vehicle v, int seat) { return invoke<Ped>(0xBB40DD2270B65366, v, seat); }
+    inline Vector3 GetEntityCoords(Entity e, BOOL alive) { return invoke<Vector3>(0x3FEF770D40960D5A, e, alive); }
+    inline void SetEntityCoords(Entity e, float x, float y, float z, BOOL xA, BOOL yA, BOOL zA, BOOL clear) {
+        invoke<Void>(0x06843DA7060A026B, e, x, y, z, xA, yA, zA, clear);
+    }
+    inline void SetEntityHeading(Entity e, float h) { invoke<Void>(0x8E2530AA8ADA980E, e, h); }
+    inline void FreezeEntityPosition(Entity e, BOOL toggle) { invoke<Void>(0x428CA6DBD1094446, e, toggle); }
+    inline void SetVehicleOnGroundProperly(Vehicle v) { invoke<BOOL>(0x49733E92263139D1, v, 5.0f); }
+    inline void SetVehicleEngineOn(Vehicle v, BOOL val, BOOL inst, BOOL noAuto) { invoke<Void>(0x2497C4717C8B881E, v, val, inst, noAuto); }
+    inline void SetVehicleFixed(Vehicle v) { invoke<Void>(0x115722B1B9C14C1C, v); }
+    inline void SetVehicleDirtLevel(Vehicle v, float lvl) { invoke<Void>(0x79D3B596FE44EE8B, v, lvl); }
+    inline Hash GetEntityModel(Entity e) { return invoke<Hash>(0x9F47B058362C84B5, e); }
+    inline void RequestModel(Hash m) { invoke<Void>(0x963D27A58DF860AC, m); }
+    inline BOOL HasModelLoaded(Hash m) { return invoke<BOOL>(0x98A4EB5D89A0C952, m); }
+    inline void SetModelAsNoLongerNeeded(Hash m) { invoke<Void>(0xE532F5D78798DAAB, m); }
+    inline Vehicle CreateVehicle(Hash m, float x, float y, float z, float h, BOOL net, BOOL mission) {
+        return invoke<Vehicle>(0xAF35D0D2583051B0, m, x, y, z, h, net, mission, FALSE);
+    }
+    inline void DeleteVehicle(Vehicle* v) { invoke<Void>(0xEA386986E786A54F, v); }
+    inline void SetPedIntoVehicle(Ped p, Vehicle v, int seat) { invoke<Void>(0xF75B0D629E1C063D, p, v, seat); }
+    inline void SetEntityAsMissionEntity(Entity e, BOOL p1, BOOL p2) { invoke<Void>(0xAD738C3085FE7E11, e, p1, p2); }
+
+    inline int GetInteriorAtCoords(float x, float y, float z) { return invoke<int>(0xB0F7F8663821D9C3, x, y, z); }
+    inline void PinInteriorInMemory(int id) { invoke<Void>(0x2CA429C029CCF247, id); }
+    inline Object GetClosestObjectOfType(float x, float y, float z, float r, Hash m, BOOL isMission, BOOL p6, BOOL p7) {
+        return invoke<Object>(0xE143FA2249364369, x, y, z, r, m, isMission, p6, p7);
+    }
+
+    inline Blip AddBlipForCoord(float x, float y, float z) { return invoke<Blip>(0x5A039BB0BCA604B6, x, y, z); }
+    inline void SetBlipSprite(Blip b, int s) { invoke<Void>(0xDF735600A4696DAF, b, s); }
+    inline void SetBlipColour(Blip b, int c) { invoke<Void>(0x03D7FB09E75D6B7E, b, c); }
+    inline void SetBlipAsShortRange(Blip b, BOOL s) { invoke<Void>(0xBE8BE4FE60E27B72, b, s); }
+    inline void BeginTextCommandSetBlipName(const char* s) { invoke<Void>(0xF9113A30DE5C6670, s); }
+    inline void AddTextComponentString(const char* s) { invoke<Void>(0x6C188BE134E074AA, s); }
+    inline void EndTextCommandSetBlipName(Blip b) { invoke<Void>(0xBC38B49BCB83BC9B, b); }
+    inline BOOL DoesBlipExist(Blip b) { return invoke<BOOL>(0xA6DB27D19ECBB7DA, b); }
+
+    inline void BeginTextCommandThefeedPost(const char* s) { invoke<Void>(0x202709F4C58A0424, s); }
+    inline int EndTextCommandThefeedPostTicker(BOOL isImportant, BOOL bHasTokens) {
+        return invoke<int>(0x2ED7843F8F801023, isImportant, bHasTokens);
+    }
+
+    inline void DoScreenFadeOut(int ms) { invoke<Void>(0x891B5B39AC6302AF, ms); }
+    inline void DoScreenFadeIn(int ms) { invoke<Void>(0xD4E8E24955024033, ms); }
+    inline BOOL IsScreenFadedOut() { return invoke<BOOL>(0xB16FCE9DDC7BA182); }
+    inline Cam CreateCam(const char* name, BOOL active) { return invoke<Cam>(0xC3981DCE61D9E13F, name, active); }
+    inline void SetCamCoord(Cam c, float x, float y, float z) { invoke<Void>(0x4D41783FB745E42E, c, x, y, z); }
+    inline void PointCamAtCoord(Cam c, float x, float y, float z) { invoke<Void>(0xF75497BB865F0803, c, x, y, z); }
+    inline void SetCamFov(Cam c, float fov) { invoke<Void>(0xB13C14F66A00D047, c, fov); }
+    inline void RenderScriptCams(BOOL render, BOOL ease, int easeTime, BOOL p3, BOOL p4) {
+        invoke<Void>(0x07E5B515DB0636FC, render, ease, easeTime, p3, p4, 0);
+    }
+    inline void DestroyCam(Cam c, BOOL thisScript) { invoke<Void>(0x865908C81A2C22E9, c, thisScript); }
+    inline BOOL DoesCamExist(Cam c) { return invoke<BOOL>(0xA7A932170592B50E, c); }
+
+    inline void SetVehicleModKit(Vehicle v, int kit) { invoke<Void>(0x1F2AA07F00B3217A, v, kit); }
+    inline int GetNumVehicleMods(Vehicle v, int modType) { return invoke<int>(0xE38E9162A2500646, v, modType); }
+    inline int GetVehicleMod(Vehicle v, int modType) { return invoke<int>(0x772960298DA26FDB, v, modType); }
+    inline void SetVehicleMod(Vehicle v, int modType, int modIndex, BOOL customTires) {
+        invoke<Void>(0x6AF0636DDEDCB6DD, v, modType, modIndex, customTires);
+    }
+    inline const char* GetModTextLabel(Vehicle v, int modType, int modValue) {
+        return invoke<const char*>(0x8935624F8C5592CC, v, modType, modValue);
+    }
+    inline const char* GetLabelText(const char* label) { return invoke<const char*>(0x7B5280EBA9840C72, label); }
+    inline void ToggleVehicleMod(Vehicle v, int modType, BOOL toggle) { invoke<Void>(0x2A1F4F37F95BAD08, v, modType, toggle); }
+    inline BOOL IsToggleModOn(Vehicle v, int modType) { return invoke<BOOL>(0x84B233A8C8FC8AE7, v, modType); }
+    inline void SetVehicleWheelType(Vehicle v, int type) { invoke<Void>(0x487EB21CC7295BA1, v, type); }
+    inline int GetVehicleWheelType(Vehicle v) { return invoke<int>(0xB3ED1BFB4BE636DC, v); }
+    inline BOOL GetVehicleModVariation(Vehicle v, int modType) { return invoke<BOOL>(0xB3924ECD70E095DC, v, modType); }
+    inline void SetVehicleTyresCanBurst(Vehicle v, BOOL toggle) { invoke<Void>(0xEB9DC3C7D8596C46, v, toggle); }
+    inline BOOL GetVehicleTyresCanBurst(Vehicle v) { return invoke<BOOL>(0x678B9BB8C3F58FEB, v); }
+    inline void GetVehicleColours(Vehicle v, int* p, int* s) { invoke<Void>(0xA19435F193E081AC, v, p, s); }
+    inline void SetVehicleColours(Vehicle v, int p, int s) { invoke<Void>(0x4F1D4BE3A7F24601, v, p, s); }
+    inline void GetVehicleExtraColours(Vehicle v, int* pearl, int* wheel) { invoke<Void>(0x3BC4245933A166F7, v, pearl, wheel); }
+    inline void SetVehicleExtraColours(Vehicle v, int pearl, int wheel) { invoke<Void>(0x2036F561ADD12E33, v, pearl, wheel); }
+    inline void SetVehicleInteriorColor(Vehicle v, int c) { if (g_has505) invoke<Void>(0xF40DD601A65F7F19, v, c); }
+    inline void SetVehicleDashboardColor(Vehicle v, int c) { if (g_has505) invoke<Void>(0x6089CDF6A57F326C, v, c); }
+    inline void SetVehicleWindowTint(Vehicle v, int tint) { invoke<Void>(0x57C51E6BAD752696, v, tint); }
+    inline int GetVehicleWindowTint(Vehicle v) { return invoke<int>(0x0EE21293DAD47C95, v); }
+    inline void SetVehicleNumberPlateTextIndex(Vehicle v, int idx) { invoke<Void>(0x9088EB5A43FFB0A1, v, idx); }
+    inline int GetVehicleNumberPlateTextIndex(Vehicle v) { return invoke<int>(0xF11BC2DD9A3E7195, v); }
+    inline const char* GetVehicleNumberPlateText(Vehicle v) { return invoke<const char*>(0x7CE1CCB9B293020E, v); }
+    inline void SetVehicleNumberPlateText(Vehicle v, const char* txt) { invoke<Void>(0x95A88F0B409CDA47, v, txt); }
+    inline void SetVehicleNeonLightEnabled(Vehicle v, int idx, BOOL toggle) { invoke<Void>(0x2AA720E4287BF269, v, idx, toggle); }
+    inline BOOL IsVehicleNeonLightEnabled(Vehicle v, int idx) { return invoke<BOOL>(0x8C4B92553E4766A5, v, idx); }
+    inline void SetVehicleNeonLightsColour(Vehicle v, int r, int g, int b) { invoke<Void>(0x8E0A582209A62695, v, r, g, b); }
+    inline void SetVehicleXenonLightsColor(Vehicle v, int idx) { if (g_has1604) invoke<Void>(0xE41033B25D003A07, v, idx); }
+    inline void SetVehicleDoorOpen(Vehicle v, int door, BOOL loose, BOOL openInst) { invoke<Void>(0x7C65DAC73C35C862, v, door, loose, openInst); }
+    inline void SetVehicleDoorsShut(Vehicle v, BOOL closeInst) { invoke<Void>(0x781B3D62BB013EF5, v, closeInst); }
+    inline void SetVehicleLights(Vehicle v, int state) { invoke<Void>(0x34E710FF01247C5A, v, state); }
+
+    inline void DisableAllControlActions(int pad) { invoke<Void>(0x5F4B6931816E599B, pad); }
+    inline BOOL IsDisabledControlJustPressed(int pad, int ctrl) { return invoke<BOOL>(0x91AEF906BCA88877, pad, ctrl); }
+    inline BOOL IsControlJustPressed(int pad, int ctrl) { return invoke<BOOL>(0x580417101DDB492F, pad, ctrl); }
+    inline void PlaySoundFrontend(int id, const char* name, const char* set, BOOL p3) {
+        invoke<Void>(0x67C540AA08E4A6F5, id, name, set, p3);
+    }
+    inline void DrawRect(float x, float y, float w, float h, int r, int g, int b, int a) {
+        invoke<Void>(0x3A618A217E5154F0, x, y, w, h, r, g, b, a, FALSE);
+    }
+    inline void SetTextFont(int f) { invoke<Void>(0x66E0276CC5F6B9DA, f); }
+    inline void SetTextScale(float s1, float s2) { invoke<Void>(0x07C837F9A01C34C9, s1, s2); }
+    inline void SetTextColour(int r, int g, int b, int a) { invoke<Void>(0xBE6B23FFA53FB442, r, g, b, a); }
+    inline void SetTextRightJustify(BOOL toggle) { invoke<Void>(0x6B3C4650BC8BEE47, toggle); }
+    inline void SetTextWrap(float start, float end) { invoke<Void>(0x63145D9C883A1A70, start, end); }
+    inline void BeginTextCommandDisplayText(const char* txt) { invoke<Void>(0x25FBB336DF1804CB, txt); }
+    inline void EndTextCommandDisplayText(float x, float y) { invoke<Void>(0xCD015E5BB0D96A57, x, y, 0); }
+    inline void BeginTextCommandDisplayHelp(const char* txt) { invoke<Void>(0x8509B634FBE7DA11, txt); }
+    inline void EndTextCommandDisplayHelp(int shape, BOOL loop, BOOL beep, int dur) {
+        invoke<Void>(0x238FFE5C7B0498A6, shape, loop, beep, dur);
+    }
+
+    // ---------------------------------------------------------------- NEW ----
+    // Each hash below was checked against a public native database:
+    //   GET_VEHICLE_CLASS, STAT_GET_INT, STAT_SET_INT, GET_DISPLAY_NAME_FROM_VEHICLE_MODEL,
+    //   GET_PLAYER_WANTED_LEVEL, SET_PLAYER_WANTED_LEVEL, SET_PLAYER_WANTED_LEVEL_NOW, DISPLAY_RADAR,
+    //   GET/SET_VEHICLE_LIVERY, GET/SET_VEHICLE_LIVERY2, GET_VEHICLE_LIVERY(2)_COUNT,
+    //   GET_VEHICLE_XENON_LIGHT_COLOR_INDEX, GET_VEHICLE_EXTRA_COLOUR_5 / _6,
+    //   ON_ENTER_MP, IS_DLC_PRESENT, GET_IS_LOADING_SCREEN_ACTIVE
+    // and, from the SDK's own natives.h (checked mechanically):
+    //   IS_PLAYER_SWITCH_IN_PROGRESS, REQUEST_IPL, IS_VALID_INTERIOR, DISABLE_INTERIOR,
+    //   SET_INTERIOR_ACTIVE, REFRESH_INTERIOR
+    // Natives from later game builds are gated by g_has505 / g_has1604 (see ReadExeInfo).
+    inline int GetVehicleClass(Vehicle v) { return invoke<int>(0x29439776AAA00A62, v); }
+    inline BOOL StatGetInt(Hash stat, int* out, int p2) { return invoke<BOOL>(0x767FBC2AC802EF3D, stat, out, p2); }
+    inline BOOL StatSetInt(Hash stat, int val, BOOL save) { return invoke<BOOL>(0xB3271D7AB655B441, stat, val, save); }
+    inline const char* GetDisplayNameFromVehicleModel(Hash m) { return invoke<const char*>(0xB215AAC32D25D019, m); }
+    inline int GetPlayerWantedLevel(Player p) { return invoke<int>(0xE28E54788CE8F12D, p); }
+    inline void SetPlayerWantedLevel(Player p, int lvl, BOOL noMission) { invoke<Void>(0x39FF19C64EF7DA5B, p, lvl, noMission); }
+    inline void SetPlayerWantedLevelNow(Player p, BOOL delay) { invoke<Void>(0xE0A7D1E497FFCD6F, p, delay); }
+    inline void DisplayRadar(BOOL toggle) { invoke<Void>(0xA0EBB943C300E693, toggle); }
+    inline int  GetVehicleLivery(Vehicle v) { return invoke<int>(0x2BB9230590DA5E8A, v); }
+    inline void SetVehicleLivery(Vehicle v, int l) { invoke<Void>(0x60BF608F1B8CD1B6, v, l); }
+    inline int  GetVehicleLiveryCount(Vehicle v) { return invoke<int>(0x87B63E25A529D526, v); }
+    inline int  GetVehicleLivery2(Vehicle v) { return g_has505 ? invoke<int>(0x60190048C0764A26, v) : -1; }
+    inline void SetVehicleLivery2(Vehicle v, int l) { if (g_has505) invoke<Void>(0xA6D3A8750DC73270, v, l); }
+    inline int  GetVehicleLivery2Count(Vehicle v) { return g_has505 ? invoke<int>(0x5ECB40269053C0D4, v) : 0; }
+    inline int  GetVehicleXenonLightColorIndex(Vehicle v) { return g_has1604 ? invoke<int>(0x3DFF319A831E0CDB, v) : -1; }
+    inline void GetVehicleExtraColour5(Vehicle v, int* c) { if (g_has505) invoke<Void>(0x7D1464D472D32136, v, c); else if (c) *c = 0; }
+    inline void GetVehicleExtraColour6(Vehicle v, int* c) { if (g_has505) invoke<Void>(0xB7635E80A5C31BFF, v, c); else if (c) *c = 0; }
+    inline void OnEnterMp() { invoke<Void>(0x0888C3502DBBEEF5); }
+    inline BOOL IsDlcPresent(Hash dlcHash) { return invoke<BOOL>(0x812595A0644CE1DE, dlcHash); }
+    inline BOOL IsPlayerSwitchInProgress() { return invoke<BOOL>(0xD9D2CFFF49FAB35F); }
+    inline void RequestIpl(const char* name) { invoke<Void>(0x41B4893843BBDB74, name); }
+    inline BOOL IsValidInterior(int id) { return invoke<BOOL>(0x26B0E73D7EAAF4D3, id); }
+    inline void DisableInterior(int id, BOOL toggle) { invoke<Void>(0x6170941419D7D8EC, id, toggle); }
+    inline void SetInteriorActive(int id, BOOL toggle) { invoke<Void>(0xE37B76C387BE28ED, id, toggle); }
+    inline void RefreshInterior(int id) { invoke<Void>(0x41F37C3427C75AE0, id); }
+}
+
+// ============================================================================
+// CONSTANTS & DATA
+// ============================================================================
+static const Vector3 DOOR_TRIGGER   = MakeVec3(-205.68f, -1310.00f, 31.29f);
+static const Vector3 SHOP_ENTER_POS = MakeVec3(-205.68f, -1313.50f, 31.29f);
+static const Vector3 WORKSHOP_POS   = MakeVec3(-211.798f, -1324.292f, 30.8904f);
+static const Vector3 SHOP_EXIT_POS  = MakeVec3(-205.68f, -1302.50f, 31.29f);
+static const Vector3 DOOR_OBJ_POS   = MakeVec3(-205.68f, -1310.68f, 30.29f);
+static const float   DOOR_CLOSED_Z  = 30.29f;
+static const float   DOOR_OPEN_Z    = 33.40f;
+static const char*   BENNYS_DOOR_MODEL = "lr_prop_supermod_door_01";
+
+// Unverified pairs carried over from the original file. A pair whose target
+// model is not installed is skipped safely (IS_MODEL_IN_CDIMAGE check).
+static const std::map<std::string, std::string> BENNYS_UPGRADES = {
+    {"banshee", "banshee2"},     {"buccaneer", "buccaneer2"}, {"chino", "chino2"},
+    {"comet2", "comet3"},        {"diablous", "diablous2"},   {"elegy2", "elegy"},
+    {"faction", "faction2"},     {"fcr", "fcr2"},             {"italigtb", "italigtb2"},
+    {"minivan", "minivan2"},     {"moonbeam", "moonbeam2"},   {"nero", "nero2"},
+    {"primo", "primo2"},         {"sabregt", "sabregt2"},     {"slamvan", "slamvan3"},
+    {"specter", "specter2"},     {"sultan", "sultanrs"},      {"tornado", "tornado5"},
+    {"virgo3", "virgo2"},        {"voodoo2", "voodoo"},       {"yosemite", "yosemite3"},
+    {"gauntlet3", "gauntlet5"},  {"peyote", "peyote3"},       {"manana", "manana2"},
+    {"glendale", "glendale2"},   {"youga2", "youga3"},        {"brioso2", "brioso3"},
+    {"weevil", "weevil2"},       {"sentinel3", "sentinel4"},  {"tenf", "tenf2"}
+};
+
+struct ModCategory {
+    std::string name;
+    int slot;
+    int camMode;
+};
+
+// slot < 0 are special entries handled by the menu code; -200..-203 open a sub-menu.
+static const int GRP_ENGINE_BAY = -200, GRP_INTERIOR = -201, GRP_AUDIO = -202, GRP_LIVERY = -203;
+// Pseudo slots (not GTA mod slots) for the two older livery systems.
+static const int SLOT_LIVERY1 = 1000, SLOT_LIVERY2 = 1001;
+
+static const std::vector<ModCategory> ALL_CATEGORIES = {
+    {"Upgrade to Benny's Custom", -100, 0},
+    {"Repair Vehicle",            -101, 0},
+    // performance
+    {"Engine",                     11,  5},
+    {"Brakes",                     12,  3},
+    {"Transmission",               13,  0},
+    {"Suspension",                 15,  3},
+    {"Armor",                      16,  0},
+    {"Turbo",                      18,  5},
+    {"Engine Bay",         GRP_ENGINE_BAY, 5},   // Engine Block, Air Filter, Struts
+    // body
+    {"Spoilers",                    0,  2},
+    {"Front Bumper",                1,  1},
+    {"Rear Bumper",                 2,  2},
+    {"Side Skirts",                 3,  0},
+    {"Exhaust",                     4,  2},
+    {"Roll Cage / Frame",           5,  4},
+    {"Grille",                      6,  1},
+    {"Hood",                        7,  1},
+    {"Fenders",                     8,  0},
+    {"Right Fender",                9,  0},
+    {"Roof",                       10,  0},
+    {"Horn",                       14,  0},
+    {"Hydraulics",                 38,  0},
+    // look
+    {"Wheels & Tires",           -105,  3},
+    {"Respray",                  -104,  0},
+    {"Liveries",           GRP_LIVERY,  0},
+    {"Lights & Neons",           -102,  1},
+    {"Plates & Vanity",          -103,  2},
+    {"Plate Holder",               25,  2},
+    {"Vanity Plates",              26,  1},
+    {"Window Tint",              -106,  0},
+    // interior + audio
+    {"Interior",          GRP_INTERIOR,  4},
+    {"Audio",                GRP_AUDIO,  6},
+    // the rest of the standard slots
+    {"Arch Cover",                 42,  3},
+    {"Aerials",                    43,  2},
+    {"Trim",                       44,  0},
+    {"Tank",                       45,  0},
+    {"Windows",                    46,  0},
+    {"Toggle Doors / Hood / Trunk",-107, 0},
+    {"Exit Benny's Workshop",    -199,  0}
+};
+
+static const std::vector<ModCategory> GROUP_ENGINE_BAY_ITEMS = {
+    {"Engine Block",               39,  5},
+    {"Air Filter",                 40,  5},
+    {"Struts",                     41,  5}
+};
+static const std::vector<ModCategory> GROUP_INTERIOR_ITEMS = {
+    {"Interior Trim",              27,  4},
+    {"Ornaments",                  28,  4},
+    {"Dashboard",                  29,  4},
+    {"Dial Design",                30,  4},
+    {"Door Speakers",              31,  4},
+    {"Seats",                      32,  4},
+    {"Steering Wheels",            33,  4},
+    {"Shifter Levers",             34,  4},
+    {"Plaques",                    35,  4}
+};
+static const std::vector<ModCategory> GROUP_AUDIO_ITEMS = {
+    {"Speakers",                   36,  6},
+    {"Trunk Audio / Subwoofers",   37,  6}
+};
+static const std::vector<ModCategory> GROUP_LIVERY_ITEMS = {
+    {"Livery",                     48,  0},            // mod slot 48
+    {"Livery (Classic)",  SLOT_LIVERY1, 0},            // SET_VEHICLE_LIVERY
+    {"Secondary Livery",  SLOT_LIVERY2, 0}             // SET_VEHICLE_LIVERY2
+};
+
+static bool IsGroupSlot(int slot) { return slot <= -200 && slot >= -203; }
+static const std::vector<ModCategory>* GroupChildren(int slot) {
+    switch (slot) {
+    case GRP_ENGINE_BAY: return &GROUP_ENGINE_BAY_ITEMS;
+    case GRP_INTERIOR:   return &GROUP_INTERIOR_ITEMS;
+    case GRP_AUDIO:      return &GROUP_AUDIO_ITEMS;
+    case GRP_LIVERY:     return &GROUP_LIVERY_ITEMS;
+    default:             return nullptr;
+    }
+}
+
+static const char* WHEEL_TYPES[13] = {
+    "Sport", "Muscle", "Lowrider", "SUV", "Offroad", "Tuner", "Bike",
+    "High End", "Benny's Original", "Benny's Bespoke", "Open Wheel", "Street", "Track"
+};
+static const char* XENON_NAMES[13] = {
+    "White", "Blue", "Electric Blue", "Mint Green", "Lime Green", "Yellow", "Golden Shower",
+    "Orange", "Red", "Pony Pink", "Hot Pink", "Purple", "Blacklight"
+};
+struct NamedRGB { const char* name; int r, g, b; };
+static const NamedRGB NEON_PRESETS[7] = {
+    {"White", 255, 255, 255}, {"Red", 255, 1, 1}, {"Electric Blue", 3, 83, 255},
+    {"Mint Green", 0, 255, 140}, {"Hot Pink", 255, 62, 150}, {"Yellow", 255, 255, 0}, {"Purple", 150, 0, 255}
+};
+static const char* PLATE_NAMES[6] = { "Blue on White 1", "Yellow on Black", "Yellow on Blue", "Blue on White 2", "Blue on White 3", "Yankton" };
+static const char* TINT_NAMES[6]  = { "None", "Pure Black", "Dark Smoke", "Light Smoke", "Stock", "Limo" };
+
+// Placeholder prices - real LSC prices scale with vehicle value. Tune freely.
+static const int PRICE_PAINT = 700, PRICE_WHEEL = 1500, PRICE_TYRE_CUSTOM = 300, PRICE_BULLETPROOF = 1000;
+static const int PRICE_XENON = 1000, PRICE_XENON_COL = 200, PRICE_NEON = 2000, PRICE_NEON_COL = 200;
+static const int PRICE_SMOKE = 1000, PRICE_PLATE = 200, PRICE_TINT = 300;
+
+static int ModPrice(int slot, int idx) {
+    if (idx < 0) return 0;
+    switch (slot) {
+    case 11: return 2000 + idx * 1500;
+    case 12: return 1200 + idx * 800;
+    case 13: return 1500 + idx * 1000;
+    case 15: return 800 + idx * 600;
+    case 16: return 1500 + idx * 1500;
+    case 18: return 8000;
+    case 23: case 24: return 1500 + (idx % 10) * 100;
+    case 14: return 500;
+    case 48: case SLOT_LIVERY1: case SLOT_LIVERY2: return 3000;
+    default: return 500 + idx * 100;
+    }
+}
+
+// ============================================================================
+// STATE
+// ============================================================================
+enum Screen { SC_MAIN, SC_GROUP, SC_MODS, SC_COLOURS, SC_WHEELS, SC_LIGHTS, SC_PLATES, SC_TINT };
+
+static const int MOD_SLOTS = 50;
+
+// Everything the menu can read back from a vehicle.
+struct Snap {
+    int  mods[MOD_SLOTS];
+    bool turbo = false, smoke = false, xenon = false;
+    int  wheelType = 0;
+    bool customTyres = false, canBurst = true;
+    int  pCol = 0, sCol = 0, pearl = 0, wheelCol = 0;
+    int  tint = 0, plate = 0;
+    bool neon[4] = { false, false, false, false };
+    int  livery = -1, livery2 = -1;          // classic livery systems (-1 = vehicle has none)
+    int  intCol = 0, dashCol = 0;            // interior trim / dashboard colour
+    int  xenonCol = -1;                      // 0..12, -1 = default
+    bool valid = false;
+};
+
+// Neon colour has no verified "get" native, so it is never previewed live:
+// the row shows a pending choice and the colour is applied only when bought.
+static int g_neonPending = -1, g_neonApplied = -1;
+
+static Blip    g_blip = 0;
+static bool    g_inShop = false;
+static Vehicle g_shopVeh = 0;
+static Cam     g_shopCam = 0;
+static int     g_camMode = -1;
+static bool    g_doorsOpen = false;
+static Screen  g_screen = SC_MAIN;
+static int     g_mainIdx = 0, g_subIdx = 0, g_activeSlot = -1;
+static Snap       g_base;
+static std::vector<ModCategory> g_visibleCategories;
+static std::vector<std::string> g_modNames;
+static std::string g_vehName;
+static std::vector<char> g_visibleAvail;                 // parallel to g_visibleCategories
+static const std::vector<ModCategory>* g_groupChildren = nullptr;
+static std::string g_groupName, g_activeName;
+static std::vector<int> g_groupMap, g_groupCounts;       // visible child -> index in group, option count
+static bool g_modFromGroup = false;
+static int  g_groupSel = 0;
+static DWORD g_exitCooldown = 0;
+
+// Map / door state
+static Object g_door = 0;
+static float  g_doorZ = DOOR_CLOSED_Z;
+static DWORD  g_doorFindTick = 0, g_doorMoveTick = 0;
+static bool   g_bennysDoorSeen = false;
+static DWORD  g_nearSince = 0, g_lastProbe = 0;
+static bool   g_probeWarned = false;
+static bool   g_mpApplied = false, g_wasLoading = false;
+static int    g_loadCycle = 0;
+
+// ============================================================================
+// UTILITIES
+// ============================================================================
+static Hash H(const char* s) { return N::GetHashKey(s); }
+
+static void Notify(const char* text) {
+    N::BeginTextCommandThefeedPost("STRING");
+    N::AddTextComponentString(text);
+    N::EndTextCommandThefeedPostTicker(FALSE, TRUE);
+}
+
+static float Dist(const Vector3& a, const Vector3& b) {
+    float dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
     return std::sqrt(dx * dx + dy * dy + dz * dz);
 }
 
-inline void ShowNotification(const std::string& msg) {
-    Nat::BEGIN_TEXT_COMMAND_THEFEED_POST("STRING");
-    Nat::ADD_TEXT_COMPONENT_SUBSTRING_PLAYER_NAME(msg.c_str());
-    Nat::END_TEXT_COMMAND_THEFEED_POST_TICKER(FALSE, TRUE);
+static Vector3 Rel(float ox, float oy, float oz) {
+    float r = (float)Cfg::kShopHeading * 3.14159265f / 180.0f;
+    float c = std::cos(r), s = std::sin(r);
+    return MakeVec3(WORKSHOP_POS.x + ox * c - oy * s, WORKSHOP_POS.y + ox * s + oy * c, WORKSHOP_POS.z + oz);
 }
 
-inline void ShowHelpText(const char* msg) {
-    Nat::BEGIN_TEXT_COMMAND_DISPLAY_HELP("STRING");
-    Nat::ADD_TEXT_COMPONENT_SUBSTRING_PLAYER_NAME(msg);
-    Nat::END_TEXT_COMMAND_DISPLAY_HELP(0, FALSE, FALSE, -1);
+static void Sfx(const char* name, const char* set = "HUD_FRONTEND_DEFAULT_SOUNDSET") {
+    N::PlaySoundFrontend(-1, name, set, TRUE);
 }
 
-inline std::string FormatMoney(int amount) {
-    if (amount <= 0) return "FREE";
-    char buf[32];
-    std::snprintf(buf, sizeof(buf), "$%d", amount);
-    std::string raw(buf);
-    std::string out = "$";
-    std::string digits = raw.substr(1);
-    int n = (int)digits.size();
-    for (int i = 0; i < n; ++i) {
-        if (i > 0 && (n - i) % 3 == 0) out += ',';
-        out += digits[i];
-    }
-    return out;
+static std::string Money(int v) {
+    std::string s = std::to_string(v < 0 ? -v : v);
+    for (int i = (int)s.size() - 3; i > 0; i -= 3) s.insert((size_t)i, ",");
+    return std::string(v < 0 ? "-$" : "$") + s;
 }
 
-inline std::string SafeLabel(const char* rawLabel, const std::string& fallback) {
-    if (!rawLabel || rawLabel[0] == '\0') return fallback;
-    const char* txt = Nat::GET_LABEL_TEXT(rawLabel);
-    if (!txt || txt[0] == '\0' || std::strcmp(txt, "NULL") == 0) return fallback;
-    return std::string(txt);
+static std::string PriceLabel(int price) {
+    return (Cfg::kUsePrices && price > 0) ? Money(price) : std::string();
 }
 
-inline Hash GetPlayerMoneyStat() {
-    Hash model = Nat::GET_ENTITY_MODEL(Nat::PLAYER_PED_ID());
-    if (model == Nat::GET_HASH_KEY("player_zero")) return Nat::GET_HASH_KEY("SP0_TOTAL_CASH");
-    if (model == Nat::GET_HASH_KEY("player_one"))  return Nat::GET_HASH_KEY("SP1_TOTAL_CASH");
-    if (model == Nat::GET_HASH_KEY("player_two"))  return Nat::GET_HASH_KEY("SP2_TOTAL_CASH");
-    return 0;
+static void FadeOutWait(int ms) {
+    N::DoScreenFadeOut(ms);
+    DWORD t = GetTickCount();
+    while (!N::IsScreenFadedOut() && GetTickCount() - t < (DWORD)ms + 1500) WAIT(0);
 }
 
-inline bool TryChargeMoney(int price) {
-    if (price <= 0) return true;
-    Hash stat = GetPlayerMoneyStat();
-    if (stat == 0) return true; // Non-protagonist / Director mode: free
+static std::string UpperCopy(std::string s) {
+    for (size_t i = 0; i < s.size(); ++i) s[i] = (char)toupper((unsigned char)s[i]);
+    return s;
+}
+
+// ------------------------------------------------------------------ money ----
+static bool MoneyStat(Hash& out) {
+    Hash m = N::GetEntityModel(N::PlayerPedId());
+    if (m == H("player_zero")) { out = H("SP0_TOTAL_CASH"); return true; }
+    if (m == H("player_one"))  { out = H("SP1_TOTAL_CASH"); return true; }
+    if (m == H("player_two"))  { out = H("SP2_TOTAL_CASH"); return true; }
+    return false;   // unknown ped (addon player etc.) -> everything free
+}
+
+static int  g_cashCache = -1;
+static DWORD g_cashTick = 0;
+static int GetCash() {
+    DWORD now = GetTickCount();
+    if (now - g_cashTick < 300) return g_cashCache;
+    g_cashTick = now;
+    Hash st = 0;
+    if (!MoneyStat(st)) { g_cashCache = -1; return -1; }
+    int c = 0;
+    N::StatGetInt(st, &c, -1);
+    g_cashCache = c;
+    return c;
+}
+
+static bool TryCharge(int cost) {
+    if (!Cfg::kUsePrices || cost <= 0) return true;
+    Hash st = 0;
+    if (!MoneyStat(st)) return true;
     int cash = 0;
-    if (!Nat::STAT_GET_INT(stat, &cash, -1)) return true;
-    if (cash < price) {
-        Nat::PLAY_SOUND_FRONTEND(-1, "ERROR", "HUD_FRONTEND_DEFAULT_SOUNDSET", TRUE);
-        ShowNotification("~r~Not enough cash!~s~ Need " + FormatMoney(price));
+    N::StatGetInt(st, &cash, -1);
+    if (cash < cost) {
+        Notify("~r~Not enough cash.");
+        Sfx("ERROR");
         return false;
     }
-    Nat::STAT_SET_INT(stat, cash - price, TRUE);
+    N::StatSetInt(st, cash - cost, TRUE);
+    g_cashTick = 0;
+    Sfx("PURCHASE", "HUD_LIQUOR_STORE_SOUNDSET");
     return true;
 }
 
-inline int EstimateModPrice(int modType, int modIdx) {
-    if (modIdx < 0) return 0; // Stock
-    switch (modType) {
-        case MOD_ARMOR:        return (modIdx + 1) * 7500;
-        case MOD_BRAKES:       return (modIdx + 1) * 5000;
-        case MOD_ENGINE:       return (modIdx + 1) * 8500;
-        case MOD_TRANSMISSION: return (modIdx + 1) * 7000;
-        case MOD_SUSPENSION:   return (modIdx + 1) * 3500;
-        case MOD_HYDRAULICS:   return 15000 + modIdx * 10000;
-        case MOD_LIVERY:       return 4500 + modIdx * 750;
-        default:               return 1200 + modIdx * 450;
+static void Refund(int cost) {
+    if (!Cfg::kUsePrices || cost <= 0) return;
+    Hash st = 0;
+    if (!MoneyStat(st)) return;
+    int cash = 0;
+    N::StatGetInt(st, &cash, -1);
+    N::StatSetInt(st, cash + cost, TRUE);
+    g_cashTick = 0;
+}
+
+// ---------------------------------------------------------------- vehicle ----
+static std::string GetUpgradeTarget(Vehicle v) {
+    Hash model = N::GetEntityModel(v);
+    for (const auto& kv : BENNYS_UPGRADES) {
+        if (H(kv.first.c_str()) == model) return kv.second;
+    }
+    return "";
+}
+
+static void CacheVehicleName(Vehicle v) {
+    g_vehName.clear();
+    const char* dn = N::GetDisplayNameFromVehicleModel(N::GetEntityModel(v));
+    if (!dn || !dn[0]) return;
+    const char* t = N::GetLabelText(dn);
+    if (t && std::strcmp(t, "NULL") != 0) g_vehName = UpperCopy(t);
+    else g_vehName = UpperCopy(dn);
+}
+
+static void ApplyMod(Vehicle v, int slot, int idx) {
+    BOOL var = (slot == 23 || slot == 24) ? N::GetVehicleModVariation(v, 23) : FALSE;
+    N::SetVehicleMod(v, slot, idx, var);
+}
+
+static Snap Capture(Vehicle v) {
+    Snap s;
+    for (int i = 0; i < MOD_SLOTS; ++i) s.mods[i] = -1;
+    N::SetVehicleModKit(v, 0);
+    for (int i = 0; i < MOD_SLOTS; ++i) {
+        if (i >= 17 && i <= 22) continue;   // toggle slots
+        if (N::GetNumVehicleMods(v, i) > 0) s.mods[i] = N::GetVehicleMod(v, i);
+    }
+    s.turbo = N::IsToggleModOn(v, 18) != 0;
+    s.smoke = N::IsToggleModOn(v, 20) != 0;
+    s.xenon = N::IsToggleModOn(v, 22) != 0;
+    s.wheelType = N::GetVehicleWheelType(v);
+    s.customTyres = N::GetVehicleModVariation(v, 23) != 0;
+    s.canBurst = N::GetVehicleTyresCanBurst(v) != 0;
+    N::GetVehicleColours(v, &s.pCol, &s.sCol);
+    N::GetVehicleExtraColours(v, &s.pearl, &s.wheelCol);
+    s.tint = N::GetVehicleWindowTint(v);
+    s.plate = N::GetVehicleNumberPlateTextIndex(v);
+    for (int i = 0; i < 4; ++i) s.neon[i] = N::IsVehicleNeonLightEnabled(v, i) != 0;
+    if (N::GetVehicleLiveryCount(v) > 0)  s.livery  = N::GetVehicleLivery(v);
+    if (N::GetVehicleLivery2Count(v) > 0) s.livery2 = N::GetVehicleLivery2(v);
+    N::GetVehicleExtraColour5(v, &s.intCol);
+    N::GetVehicleExtraColour6(v, &s.dashCol);
+    { int xc = N::GetVehicleXenonLightColorIndex(v); s.xenonCol = (xc >= 0 && xc <= 12) ? xc : -1; }
+    s.valid = true;
+    return s;
+}
+
+static void ApplySnap(Vehicle v, const Snap& s) {
+    if (!s.valid) return;
+    N::SetVehicleModKit(v, 0);
+    N::SetVehicleWheelType(v, s.wheelType);          // wheel type first, wheel mods after
+    for (int i = 0; i < MOD_SLOTS; ++i) {
+        if (i >= 17 && i <= 22) continue;
+        int n = N::GetNumVehicleMods(v, i);
+        if (n <= 0) continue;
+        int idx = s.mods[i];
+        if (idx >= n) idx = -1;
+        BOOL var = (i == 23 || i == 24) ? (BOOL)s.customTyres : FALSE;
+        N::SetVehicleMod(v, i, idx, var);
+    }
+    N::ToggleVehicleMod(v, 18, s.turbo);
+    N::ToggleVehicleMod(v, 20, s.smoke);
+    N::ToggleVehicleMod(v, 22, s.xenon);
+    N::SetVehicleTyresCanBurst(v, s.canBurst);
+    N::SetVehicleColours(v, s.pCol, s.sCol);
+    N::SetVehicleExtraColours(v, s.pearl, s.wheelCol);
+    N::SetVehicleWindowTint(v, s.tint);
+    N::SetVehicleNumberPlateTextIndex(v, s.plate);
+    for (int i = 0; i < 4; ++i) N::SetVehicleNeonLightEnabled(v, i, s.neon[i]);
+    { int lc = N::GetVehicleLiveryCount(v);  if (lc > 0 && s.livery  >= 0 && s.livery  < lc) N::SetVehicleLivery(v, s.livery); }
+    { int lc = N::GetVehicleLivery2Count(v); if (lc > 0 && s.livery2 >= 0 && s.livery2 < lc) N::SetVehicleLivery2(v, s.livery2); }
+    N::SetVehicleInteriorColor(v, s.intCol);
+    N::SetVehicleDashboardColor(v, s.dashCol);
+    N::SetVehicleXenonLightsColor(v, s.xenonCol < 0 ? 255 : s.xenonCol);
+}
+
+static void RevertPreview() {
+    if (!g_shopVeh) return;
+    ApplySnap(g_shopVeh, g_base);
+    g_neonPending = g_neonApplied;
+}
+
+// ------------------------------------------------------------ restrictions ---
+static bool CanEnterWith(Vehicle v, std::string& why) {
+    int cls = N::GetVehicleClass(v);
+    switch (cls) {
+    case 13: why = "Bicycles can't be modified here."; return false;
+    case 14: case 15: case 16: case 21:
+        why = "Benny's only works on land vehicles."; return false;
+    case 18:
+        if (!Cfg::kAllowEmergency) { why = "Benny's won't touch emergency vehicles."; return false; }
+        break;
+    case 10: case 19: case 20:
+        if (!Cfg::kAllowOversized) { why = "That vehicle is too big for the workshop."; return false; }
+        break;
+    default: break;
+    }
+    if (Cfg::kBlockWhenWanted && N::GetPlayerWantedLevel(N::PlayerId()) > 0) {
+        why = "Lose the cops first."; return false;
+    }
+    if (Cfg::kRequireBennysMap && !g_bennysDoorSeen) {
+        why = "Benny's map data isn't loaded (see BennysSP.log)."; return false;
+    }
+    return true;
+}
+
+// ============================================================================
+// MAP LOADING DIAGNOSTICS
+// ============================================================================
+// ============================================================================
+// MAP LOADER  (tiers B -> A -> C, see the header comment)
+// namespace Lr is derived from Nochala's Loader.cs / LegacyWorkshopLoader.cs (GPL-3.0).
+// Safety rules: every read/write goes through ReadProcessMemory/WriteProcessMemory (a bad
+// address returns false instead of faulting); nothing is written until every code region
+// matches its SHA-256 and every structure check passes; the temporary table edit is always undone.
+// ============================================================================
+namespace Lr {
+
+typedef std::vector<uint8_t> Bytes;
+enum Result { R_REFUSED, R_FAILED, R_DONE, R_ALREADY };
+
+static const uint32_t kLowriders         = 0x61322A35u;
+static const uint32_t kOnlineGroup       = 0xBCC89179u;
+static const uint32_t kStoryGroup        = 0x578F99E2u;
+static const uint32_t kWorkshopChangeSet = 0x4CDFC843u;
+static const uint32_t kWorkshopOverlay   = 0xF9904BBCu;
+static const size_t   kDescSize = 0x18;
+static const size_t   kPairSize = 8;
+
+static bool MemRead(const void* addr, void* out, size_t len) {
+    if (!addr) return false;
+    SIZE_T got = 0;
+    return ReadProcessMemory(GetCurrentProcess(), addr, out, len, &got) && got == len;
+}
+static bool MemWrite(void* addr, const void* data, size_t len) {
+    if (!addr) return false;
+    SIZE_T put = 0;
+    return WriteProcessMemory(GetCurrentProcess(), addr, data, len, &put) && put == len;
+}
+static bool Rd(const void* addr, size_t len, Bytes& out) {
+    out.assign(len, 0);
+    return len == 0 || MemRead(addr, &out[0], len);
+}
+static uint16_t U16(const Bytes& b, size_t o) { uint16_t v = 0; if (o + 2 <= b.size()) std::memcpy(&v, &b[o], 2); return v; }
+static uint32_t U32(const Bytes& b, size_t o) { uint32_t v = 0; if (o + 4 <= b.size()) std::memcpy(&v, &b[o], 4); return v; }
+static uint64_t U64(const Bytes& b, size_t o) { uint64_t v = 0; if (o + 8 <= b.size()) std::memcpy(&v, &b[o], 8); return v; }
+static uint8_t* P64(const Bytes& b, size_t o) { return reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(U64(b, o))); }
+static void PutU16(Bytes& b, size_t o, uint16_t v) { if (o + 2 <= b.size()) std::memcpy(&b[o], &v, 2); }
+static void PutU32(Bytes& b, size_t o, uint32_t v) { if (o + 4 <= b.size()) std::memcpy(&b[o], &v, 4); }
+static void PutU64(Bytes& b, size_t o, uint64_t v) { if (o + 8 <= b.size()) std::memcpy(&b[o], &v, 8); }
+
+static bool Sha256Hex(const uint8_t* data, size_t len, std::string& out) {
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0) return false;
+    bool ok = false;
+    ULONG objLen = 0, got = 0;
+    if (BCryptGetProperty(alg, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&objLen), sizeof(objLen), &got, 0) >= 0 && objLen > 0) {
+        std::vector<uint8_t> obj(objLen);
+        BCRYPT_HASH_HANDLE h = nullptr;
+        uint8_t digest[32] = {};
+        if (BCryptCreateHash(alg, &h, obj.data(), objLen, nullptr, 0, 0) >= 0) {
+            if (BCryptHashData(h, const_cast<PUCHAR>(data), static_cast<ULONG>(len), 0) >= 0 &&
+                BCryptFinishHash(h, digest, 32, 0) >= 0) {
+                static const char* hx = "0123456789ABCDEF";
+                out.clear();
+                for (int i = 0; i < 32; ++i) { out += hx[digest[i] >> 4]; out += hx[digest[i] & 15]; }
+                ok = true;
+            }
+            BCryptDestroyHash(h);
+        }
+    }
+    BCryptCloseAlgorithmProvider(alg, 0);
+    return ok;
+}
+
+static bool VerifyCode(const uint8_t* base, uint32_t rva, uint32_t len, const char* expected, std::string& err) {
+    char where[40];
+    std::snprintf(where, sizeof(where), "RVA 0x%X", (unsigned)rva);
+    Bytes code;
+    if (!Rd(base + rva, len, code)) { err = std::string("could not read game code at ") + where; return false; }
+    std::string hex;
+    if (!Sha256Hex(code.data(), code.size(), hex)) { err = "SHA-256 is unavailable"; return false; }
+    if (hex != expected) { err = std::string("game code differs from the verified build at ") + where; return false; }
+    return true;
+}
+
+static bool FindPack(void* map, size_t packSize, size_t nameOffset, uint8_t*& pack, std::string& err) {
+    Bytes hdr;
+    if (!Rd(static_cast<uint8_t*>(map) + 0x28, 10, hdr)) { err = "could not read the DLC map pack list"; return false; }
+    uint8_t* entries = P64(hdr, 0);
+    size_t count = U16(hdr, 8);
+    if (!entries || count == 0 || count > 4096) { err = "unexpected DLC map pack count"; return false; }
+    Bytes data;
+    if (!Rd(entries, count * packSize, data)) { err = "could not read the DLC map packs"; return false; }
+    pack = nullptr;
+    for (size_t i = 0; i < count; ++i) {
+        if (U32(data, i * packSize + nameOffset) == kLowriders) {
+            if (pack) { err = "more than one Lowriders map pack was found"; return false; }
+            pack = entries + i * packSize;
+        }
+    }
+    if (!pack) { err = "the Lowriders map pack is unavailable"; return false; }
+    return true;
+}
+
+static bool VerifyDescriptor(const Bytes& rows, std::string& err) {
+    int matches = 0;
+    for (size_t off = 0; off + kDescSize <= rows.size(); off += kDescSize) {
+        uint32_t group = U32(rows, off);
+        if (group == kStoryGroup) { err = "the Lowriders pack already has a story-mode descriptor"; return false; }
+        if (group != kOnlineGroup) continue;
+        size_t count = U16(rows, off + 16);
+        if (count == 0 || count > 256) { err = "unexpected Lowriders group size"; return false; }
+        Bytes keys;
+        if (!Rd(P64(rows, off + 8), count * 4, keys)) { err = "could not read the Lowriders group keys"; return false; }
+        for (size_t i = 0; i + 4 <= keys.size(); i += 4)
+            if (U32(keys, i) == kWorkshopChangeSet) ++matches;
+    }
+    if (matches != 1) { err = "expected exactly one stock Lowriders workshop descriptor"; return false; }
+    return true;
+}
+
+// Temporarily appends "story-mode group -> workshop change-set" to the Lowriders descriptor
+// table, runs the game's own dispatcher, then ALWAYS restores the stock table.
+template <class Fn>
+static bool WithDescriptor(uint8_t* descArr, Fn activate, std::string& err) {
+    Bytes original;
+    if (!Rd(descArr, 10, original)) { err = "could not read the descriptor table"; return false; }
+    size_t count = U16(original, 8);
+    if (count == 0 || count >= 64) { err = "unexpected Lowriders descriptor count"; return false; }
+    size_t originalSize = count * kDescSize;
+    Bytes stock;
+    if (!Rd(P64(original, 0), originalSize, stock)) { err = "could not read the stock descriptor rows"; return false; }
+    if (!VerifyDescriptor(stock, err)) return false;
+
+    size_t keyOffset = originalSize + kDescSize;
+    Bytes* scratch = new Bytes(keyOffset + 4, 0);          // must outlive activate(): the game reads it
+    std::memcpy(&(*scratch)[0], &stock[0], originalSize);
+    PutU32(*scratch, originalSize, kStoryGroup);
+    PutU64(*scratch, originalSize + 8, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&(*scratch)[keyOffset])));
+    (*scratch)[originalSize + 16] = 1;
+    PutU32(*scratch, keyOffset, kWorkshopChangeSet);
+
+    Bytes temporary(10, 0);
+    PutU64(temporary, 0, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&(*scratch)[0])));
+    PutU16(temporary, 8, static_cast<uint16_t>(count + 1));
+
+    bool wrote = MemWrite(descArr, &temporary[0], temporary.size());
+    if (wrote) activate();
+    bool restored = MemWrite(descArr, &original[0], original.size());
+    if (!restored) {
+        err = "could not restore the descriptor table (scratch memory intentionally kept alive)";
+        return false;                                       // never free memory the game may still point at
+    }
+    delete scratch;
+    if (!wrote) { err = "could not update the descriptor table"; return false; }
+    return true;
+}
+
+// ---- Enhanced 1.0.1158.16 -------------------------------------------------
+typedef void* (*EnhBuildFn)(void* mapState, void* pack, uint32_t* group);
+
+static bool CountPairsEnhanced(uint8_t* pack, int& matches, std::string& err) {
+    Bytes hdr;
+    if (!Rd(pack + 0x108, 10, hdr)) { err = "could not read the active changeset list"; return false; }
+    size_t count = U16(hdr, 8);
+    if (count == 0 || count > 4096) { err = "unexpected active Lowriders changeset count"; return false; }
+    Bytes data;
+    if (!Rd(P64(hdr, 0), count * kPairSize, data)) { err = "could not read the active changesets"; return false; }
+    matches = 0;
+    for (size_t i = 0; i + kPairSize <= data.size(); i += kPairSize)
+        if (U32(data, i + 4) == kWorkshopChangeSet) ++matches;
+    return true;
+}
+
+static Result Enhanced(uint8_t* base, std::string& err) {
+    const uint32_t kMapStateRva = 0x029CAFC8, kBuildRva = 0x00C26F00;
+    if (!VerifyCode(base, 0x00C25610, 0x9A9, "4923A735381A2104C8F04C8799C99A40CA1246DDEEB6A6A5A79C1A4B7587F05D", err)) return R_REFUSED;
+    if (!VerifyCode(base, kBuildRva,  0xE1,  "7F8036A791847FFDAD1F3FA964CF86400F296B4DFCB2E6FD5DF2BF885BE5CAFB", err)) return R_REFUSED;
+    if (!VerifyCode(base, 0x00C272A0, 0x204, "1D5C0FB10B6502A3CB7B3C6CE454FAC4C22483943A66B30100CFB4DDBFF00C9D", err)) return R_REFUSED;
+
+    void* map = nullptr;
+    if (!MemRead(base + kMapStateRva, &map, sizeof(map)) || !map) { err = "could not read the game map state"; return R_FAILED; }
+    uint8_t* pack = nullptr;
+    if (!FindPack(map, 0x120, 0x80, pack, err)) return R_FAILED;
+
+    int existing = 0;
+    if (!CountPairsEnhanced(pack, existing, err)) return R_FAILED;
+    if (existing == 1) return R_ALREADY;
+    if (existing > 1) { err = "the workshop changeset is registered more than once"; return R_FAILED; }
+
+    EnhBuildFn build = reinterpret_cast<EnhBuildFn>(base + kBuildRva);
+    bool ok = WithDescriptor(pack + 0x98, [&]() {
+        uint32_t group = kStoryGroup;
+        build(map, pack, &group);
+    }, err);
+    if (!ok) return R_FAILED;
+
+    int after = 0;
+    if (!CountPairsEnhanced(pack, after, err)) return R_FAILED;
+    if (after != 1) { err = "the game did not register exactly one workshop changeset"; return R_FAILED; }
+    return R_DONE;
+}
+
+// ---- Legacy 1.0.3889.0 ----------------------------------------------------
+typedef void (*LegDispatchFn)(void* map, void* pack, uint32_t* group);
+
+static bool GetPairsLegacy(uint8_t* pack, Bytes& pairs, std::string& err) {
+    Bytes info;
+    if (!Rd(pack + 0xD8, 12, info)) { err = "could not read the Lowriders changeset list"; return false; }
+    size_t count = U16(info, 8);
+    if (count < 2 || count > 32 || count > U16(info, 10)) { err = "unexpected Lowriders changeset count"; return false; }
+    if (!Rd(P64(info, 0), count * kPairSize, pairs)) { err = "could not read the Lowriders changesets"; return false; }
+    return true;
+}
+static bool HasWorkshopPair(const Bytes& pairs) {
+    for (size_t i = 0; i + kPairSize <= pairs.size(); i += kPairSize)
+        if (U32(pairs, i) == kOnlineGroup && U32(pairs, i + 4) == kWorkshopChangeSet) return true;
+    return false;
+}
+static bool SamePairs(const Bytes& pairs, const Bytes& expected, size_t count) {
+    return pairs.size() == count * kPairSize && expected.size() >= pairs.size() &&
+           std::memcmp(pairs.data(), expected.data(), pairs.size()) == 0;
+}
+static bool FindOverlay(void* map, uint8_t*& overlay, std::string& err) {
+    Bytes reg;
+    if (!Rd(static_cast<uint8_t*>(map) + 8, 12, reg)) { err = "could not read the overlay registry"; return false; }
+    size_t count = U16(reg, 8);
+    if (count == 0 || count > 1024 || count > U16(reg, 10)) { err = "unexpected overlay registry size"; return false; }
+    Bytes entries;
+    if (!Rd(P64(reg, 0), count * 8, entries)) { err = "could not read the overlay entries"; return false; }
+    uint8_t* found = nullptr;
+    uint8_t* preferred = nullptr;
+    int priority = INT_MIN;
+    bool tied = false;
+    for (size_t i = 0; i < count; ++i) {
+        uint8_t* entry = P64(entries, i * 8);
+        Bytes row;
+        if (!Rd(entry, 21, row)) { err = "could not read an overlay row"; return false; }
+        uint32_t ov = U32(row, 4);
+        if (ov == kWorkshopOverlay) {
+            int rp = static_cast<int8_t>(row[20]);
+            if (rp > priority) { preferred = entry; priority = rp; tied = false; }
+            else if (rp == priority) tied = true;
+        }
+        if (U32(row, 8) != kWorkshopChangeSet) continue;
+        if (found || U32(row, 0) != kLowriders || ov != kWorkshopOverlay || U32(row, 12) != kOnlineGroup) {
+            err = "unexpected workshop overlay registration"; return false;
+        }
+        found = entry;
+    }
+    if (!found || preferred != found || tied) { err = "the workshop overlay could not be resolved uniquely"; return false; }
+    overlay = found;
+    return true;
+}
+// The game's map code uses a per-thread allocator. SHV runs this script on the game's own
+// thread, so it must already be set up; if it is not, refuse instead of risking a fault.
+static bool LegacyAllocatorReady(uint8_t* base, uint32_t tlsIndexRva, std::string& err) {
+#ifdef _MSC_VER
+    int index = 0;
+    if (!MemRead(base + tlsIndexRva, &index, sizeof(index)) || index < 0 || index >= 1088) { err = "unexpected allocator TLS index"; return false; }
+    void** tls = reinterpret_cast<void**>(__readgsqword(0x58));
+    void* slot = nullptr;
+    void* alloc = nullptr;
+    void* first = nullptr;
+    if (!tls || !MemRead(tls + index, &slot, sizeof(slot)) || !slot ||
+        !MemRead(static_cast<uint8_t*>(slot) + 0x22B8, &alloc, sizeof(alloc)) || !alloc ||
+        !MemRead(alloc, &first, sizeof(first)) || !first) {
+        err = "the game-thread allocator is unavailable on this thread";
+        return false;
+    }
+    return true;
+#else
+    (void)base; (void)tlsIndexRva;
+    err = "not available in this build environment";
+    return false;
+#endif
+}
+
+static Result Legacy(uint8_t* base, std::string& err) {
+    const uint32_t kMapStateRva = 0x01EC1EB0, kDispatchRva = 0x0092AA40, kTlsIndexRva = 0x02FC27B0;
+    if (!VerifyCode(base, kDispatchRva, 0xBE,  "DB3F880121AD08C622E621A1A00D3FDF651267DF0D5030F3DF75B860A72012F6", err)) return R_REFUSED;
+    if (!VerifyCode(base, 0x0092AB00,  0xFE,  "C01B8EE969CBED08FE858D8684ED342504104A8299B5C727FD63B1FDF3FF2E10", err)) return R_REFUSED;
+    if (!VerifyCode(base, 0x0092A4B8,  0x4F4, "EBA60087A4DAB77B431E30C6374CAD5A1D3476B700FE6F507496947CF39F167D", err)) return R_REFUSED;
+    if (!VerifyCode(base, 0x0095443C,  0xEA,  "C5C2D505517DC934FD656C9B2EB615F21F01E73A6F4864C0208FEC4A69218A49", err)) return R_REFUSED;
+
+    void* map = nullptr;
+    if (!MemRead(base + kMapStateRva, &map, sizeof(map)) || !map) { err = "could not read the game map state"; return R_FAILED; }
+    uint8_t* pack = nullptr;
+    if (!FindPack(map, 0xF0, 0x60, pack, err)) return R_FAILED;
+    uint8_t* overlay = nullptr;
+    if (!FindOverlay(map, overlay, err)) return R_FAILED;
+
+    uint32_t overlayState = 0;
+    if (!MemRead(overlay + 0x10, &overlayState, 4)) { err = "could not read the overlay state"; return R_FAILED; }
+    Bytes pairs;
+    if (!GetPairsLegacy(pack, pairs, err)) return R_FAILED;
+    if (HasWorkshopPair(pairs) && overlayState == 2) return R_ALREADY;
+
+    Bytes expected(3 * kPairSize, 0);
+    const uint32_t stockPairs[4] = { 0x5BF6578Fu, 0xA0DF2C6Fu, 0x5BF6578Fu, 0x37B569AAu };
+    std::memcpy(&expected[0], stockPairs, sizeof(stockPairs));
+    Bytes mapMode;
+    if (!Rd(static_cast<uint8_t*>(map) + 0x17C, 6, mapMode)) { err = "could not read the map mode"; return R_FAILED; }
+    if (overlayState != 1 || mapMode[5] != 1 || U32(mapMode, 0) != 0 || !SamePairs(pairs, expected, 2)) {
+        err = "unexpected map state or Lowriders changesets"; return R_FAILED;
+    }
+    if (!LegacyAllocatorReady(base, kTlsIndexRva, err)) return R_FAILED;
+
+    LegDispatchFn dispatch = reinterpret_cast<LegDispatchFn>(base + kDispatchRva);
+    bool ok = WithDescriptor(pack + 0x78, [&]() {
+        uint32_t group = kStoryGroup;
+        dispatch(map, pack, &group);
+    }, err);
+    if (!ok) return R_FAILED;
+
+    PutU32(expected, 16, kOnlineGroup);
+    PutU32(expected, 20, kWorkshopChangeSet);
+    Bytes after;
+    uint32_t stateAfter = 0;
+    if (!GetPairsLegacy(pack, after, err) || !MemRead(overlay + 0x10, &stateAfter, 4)) { if (err.empty()) err = "could not re-read the map state"; return R_FAILED; }
+    if (!SamePairs(after, expected, 3) || stateAfter != 2) { err = "the game did not register the expected workshop changeset"; return R_FAILED; }
+    return R_DONE;
+}
+
+// Only executables whose map code was verified byte-for-byte by the original author.
+static Result TryVerifiedBuild(const ExeInfo& e, std::string& msg) {
+    if (!e.ok) { msg = "the game's version info could not be read"; return R_REFUSED; }
+    uint8_t* base = reinterpret_cast<uint8_t*>(GetModuleHandleA(nullptr));
+    if (!base) { msg = "no module base"; return R_REFUSED; }
+    if (e.enhanced) {
+        if (e.major == 1 && e.minor == 0 && e.build == 1158 && e.priv == 16) return Enhanced(base, msg);
+    } else {
+        if (e.major == 1 && e.minor == 0 && e.build == 3889 && e.priv == 0) return Legacy(base, msg);
+    }
+    char b[120];
+    std::snprintf(b, sizeof(b), "%s %u.%u.%u.%u has no verified tier-B entry",
+                  e.enhanced ? "Enhanced" : "Legacy", e.major, e.minor, e.build, e.priv);
+    msg = b;
+    return R_REFUSED;
+}
+
+}  // namespace Lr
+
+// ---- loader driver (runs from the main loop, never blocks) -------------------
+enum LoaderStage { LS_WAIT_STABLE, LS_ACTIVATE, LS_WAIT_B, LS_WAIT_A, LS_WAIT_C, LS_DONE };
+static LoaderStage g_ls = LS_WAIT_STABLE;
+static DWORD       g_lsStableSince = 0, g_lsDeadline = 0;
+static char        g_lsTier = '-';
+static std::string g_lsResult = "loader has not run yet";
+
+static const char* const kBennysIpls[] = {
+    "lr_sc1_02", "lr_sc1_02_critical_0", "lr_sc1_02_interior_0_supermod_int_milo_",
+    "lr_sc1_02_long_0", "lr_sc1_02_strm_0", "lr_sc1_rd_critical_0", "lr_sc1_rd_long_0"
+};
+
+static bool DlcPresent() { return N::IsDlcPresent(H("bennys_sp")) != 0; }
+
+static bool BennysInteriorId(int& id) {
+    int a = N::GetInteriorAtCoords(-205.8687f, -1314.41f, 30.47519f);
+    int b = N::GetInteriorAtCoords(-211.798f, -1324.292f, 30.37535f);
+    id = (a != 0) ? a : b;
+    return id != 0 && N::IsValidInterior(id) != 0;
+}
+
+static void LoaderFinish(const std::string& msg) {
+    g_ls = LS_DONE;
+    g_lsResult = msg;
+    Log("[Loader] " + msg);
+}
+
+static void RestartLoader(const std::string& why) {
+    g_lsTier = '-';
+    g_lsStableSince = 0;
+    if (!Cfg::kLoadMapFromGameFiles) { LoaderFinish("disabled (Cfg::kLoadMapFromGameFiles = false)"); return; }
+    g_ls = LS_WAIT_STABLE;
+    g_lsResult = "waiting for stable gameplay";
+    Log("[Loader] (re)starting: " + why);
+}
+
+static void StartTierC(DWORD now) {
+    if (!Cfg::kAllowMpMapFallback) {
+        LoaderFinish("Benny's did not appear and the ON_ENTER_MP fallback is disabled (Cfg::kAllowMpMapFallback).");
+        return;
+    }
+    N::OnEnterMp();
+    g_mpApplied = true;
+    g_lsTier = 'C';
+    g_ls = LS_WAIT_C;
+    g_lsDeadline = now + 10000;
+    Log("[Loader] Tier C: ON_ENTER_MP called (loads all Online map content).");
+}
+
+static void StartTierA(DWORD now) {
+    if (g_exe.enhanced || !BuildAtLeast(350)) { StartTierC(now); return; }
+    for (size_t i = 0; i < sizeof(kBennysIpls) / sizeof(kBennysIpls[0]); ++i) N::RequestIpl(kBennysIpls[i]);
+    g_lsTier = 'A';
+    g_ls = LS_WAIT_A;
+    g_lsDeadline = now + 8000;
+    Log("[Loader] Tier A: requested the Benny's IPLs.");
+}
+
+static void LoaderTick() {
+    if (g_ls == LS_DONE) return;
+    DWORD now = GetTickCount();
+    bool busy = N::GetIsLoadingScreenActive() || N::IsPlayerSwitchInProgress() || !N::IsPlayerPlaying(N::PlayerId());
+
+    if (g_ls == LS_WAIT_STABLE) {
+        if (busy) { g_lsStableSince = 0; return; }
+        if (g_lsStableSince == 0) g_lsStableSince = now;
+        if (now - g_lsStableSince >= 2500) g_ls = LS_ACTIVATE;
+        return;
+    }
+
+    if (g_ls == LS_ACTIVATE) {
+        if (busy) { g_ls = LS_WAIT_STABLE; g_lsStableSince = 0; return; }
+        if (DlcPresent()) { LoaderFinish("the bennys_sp DLC is installed and loads the map; nothing to do."); return; }
+        int existing = 0;
+        if (BennysInteriorId(existing)) { LoaderFinish("Benny's interior is already registered (game, DLC or another mod); nothing to do."); return; }
+        if (Cfg::kUseVerifiedBuildPatch) {
+            std::string msg;
+            Lr::Result r = Lr::TryVerifiedBuild(g_exe, msg);
+            if (r == Lr::R_DONE || r == Lr::R_ALREADY) {
+                g_lsTier = 'B';
+                g_ls = LS_WAIT_B;
+                g_lsDeadline = now + 10000;
+                Log(std::string("[Loader] Tier B: ") + (r == Lr::R_DONE ? "registered the Lowriders workshop change-set." : "the change-set was already registered."));
+                return;
+            }
+            Log("[Loader] Tier B skipped: " + msg);
+        }
+        StartTierA(now);
+        return;
+    }
+
+    // A tier has run: wait for Benny's interior to appear.
+    int id = 0;
+    if (BennysInteriorId(id)) {
+        N::DisableInterior(id, FALSE);
+        N::SetInteriorActive(id, TRUE);
+        N::RefreshInterior(id);
+        char b[160];
+        std::snprintf(b, sizeof(b), "Benny's interior registered by tier %c (interior id %d).", g_lsTier, id);
+        LoaderFinish(b);
+        return;
+    }
+    if (now < g_lsDeadline) return;
+    if (g_ls == LS_WAIT_B)      { Log("[Loader] Tier B ran but the interior did not appear in time."); StartTierA(now); }
+    else if (g_ls == LS_WAIT_A) { Log("[Loader] Tier A: no interior after requesting the IPLs."); StartTierC(now); }
+    else LoaderFinish("no tier made Benny's interior appear. The Lowriders map pack may be missing from this game build.");
+}
+
+static void DumpDiagnostics(bool notify) {
+    Vector3 p = N::GetEntityCoords(N::PlayerPedId(), TRUE);
+    float d = Dist(p, DOOR_TRIGGER);
+    int id = N::GetInteriorAtCoords(WORKSHOP_POS.x, WORKSHOP_POS.y, WORKSHOP_POS.z);
+    Object door = N::GetClosestObjectOfType(DOOR_OBJ_POS.x, DOOR_OBJ_POS.y, DOOR_OBJ_POS.z, 15.0f,
+                                            H(BENNYS_DOOR_MODEL), FALSE, FALSE, FALSE);
+    char buf[800];
+    std::snprintf(buf, sizeof(buf), "[Diag] distance to shop=%.0fm interior id=%d | %s prop near door=%d | door seen earlier=%d | ON_ENTER_MP called=%d | bennys_sp DLC present=%d | loader tier=%c result=%s | game=%s %u.%u.%u.%u %s",
+                  d, id, BENNYS_DOOR_MODEL, door ? 1 : 0, (int)g_bennysDoorSeen, (int)g_mpApplied, (int)DlcPresent(), g_lsTier, g_lsResult.c_str(),
+                  g_exe.file.c_str(), g_exe.major, g_exe.minor, g_exe.build, g_exe.priv, g_exe.enhanced ? "Enhanced" : "Legacy");
+    Log(buf);
+    if (!notify) return;
+    if (d > 150.0f) {
+        Notify("~r~Benny's~s~ diagnostic: drive within ~150 m of the shop, then press ~y~F10~s~ again.");
+    } else {
+        std::snprintf(buf, sizeof(buf), "~r~Benny's~s~ door prop: ~y~%s~s~ | interior id ~y~%d~s~ | seen ~y~%s",
+                      door ? "FOUND" : "missing", id, g_bennysDoorSeen ? "yes" : "no");
+        Notify(buf);
+    }
+}
+
+// Cheap, low-frequency check - never touches the world, only reports.
+static void ProbeBennysMap(const Vector3& pos) {
+    DWORD now = GetTickCount();
+    if (Dist(pos, DOOR_TRIGGER) > 150.0f) { g_nearSince = 0; return; }
+    if (g_nearSince == 0) { g_nearSince = now; Log("[Map] player is near Benny's, probing for map data"); }
+    if (now - g_lastProbe < 1000) return;
+    g_lastProbe = now;
+    if (g_bennysDoorSeen || g_probeWarned) return;
+    if (now - g_nearSince > (DWORD)(Cfg::kProbeSeconds * 1000)) {
+        g_probeWarned = true;
+        Log("[Map] Benny's garage door prop was NOT found near the shop. Loader says: " + g_lsResult);
+        DumpDiagnostics(false);
+        Notify("~r~Benny's~s~ map not detected. Details in BennysSP.log.");
+    }
+}
+
+static void EnsureBlip() {
+    if (!Cfg::kShowBlip) return;
+    if (g_blip && N::DoesBlipExist(g_blip)) return;
+    g_blip = N::AddBlipForCoord(DOOR_TRIGGER.x, DOOR_TRIGGER.y, DOOR_TRIGGER.z);
+    N::SetBlipSprite(g_blip, 446);
+    N::SetBlipColour(g_blip, 0);
+    N::SetBlipAsShortRange(g_blip, TRUE);
+    N::BeginTextCommandSetBlipName("STRING");
+    N::AddTextComponentString("Benny's Original Motor Works");
+    N::EndTextCommandSetBlipName(g_blip);
+}
+
+static void UpdateGarageShutter(const Vector3& pos) {
+    if (Dist(pos, DOOR_OBJ_POS) > 60.0f) return;
+    DWORD now = GetTickCount();
+
+    if (!g_door || !N::DoesEntityExist(g_door)) {
+        if (now - g_doorFindTick < 1000) return;
+        g_doorFindTick = now;
+        g_door = N::GetClosestObjectOfType(DOOR_OBJ_POS.x, DOOR_OBJ_POS.y, DOOR_OBJ_POS.z, 10.0f,
+                                           H(BENNYS_DOOR_MODEL), FALSE, FALSE, FALSE);
+        if (!g_door) return;
+        g_doorZ = N::GetEntityCoords(g_door, TRUE).z;
+        g_doorMoveTick = now;
+        if (!g_bennysDoorSeen) {
+            g_bennysDoorSeen = true;
+            Log("[Map] Benny's garage door prop found - Benny's map data is active.");
+        }
+    }
+
+    float targetZ = (Dist(pos, DOOR_TRIGGER) < 12.0f && !g_inShop) ? DOOR_OPEN_Z : DOOR_CLOSED_Z;
+    float dt = (float)(now - g_doorMoveTick) / 1000.0f;
+    g_doorMoveTick = now;
+    if (dt > 0.1f) dt = 0.1f;
+
+    float diff = targetZ - g_doorZ;
+    if (std::fabs(diff) > 0.01f) {
+        float step = 2.5f * dt;
+        g_doorZ += (std::fabs(diff) < step) ? diff : (diff > 0 ? step : -step);
+        N::FreezeEntityPosition(g_door, TRUE);
+        N::SetEntityCoords(g_door, DOOR_OBJ_POS.x, DOOR_OBJ_POS.y, g_doorZ, FALSE, FALSE, FALSE, FALSE);
     }
 }
 
 // ============================================================================
-// 4. MAP LOADER & GARAGE DOOR CONTROLLER (One-shot, zero-flicker state machine)
+// CAMERA
 // ============================================================================
-struct MapManager {
-    enum LoadStage {
-        STAGE_WAIT_GAMEPLAY = 0,
-        STAGE_RUN_ON_ENTER_MP,
-        STAGE_VERIFY_AFTER_MP,
-        STAGE_VERIFY_AFTER_CHANGESET,
-        STAGE_DONE
+static void SetPreviewCamera(int mode) {
+    if (!g_inShop || !g_shopVeh || mode == g_camMode) return;
+    g_camMode = mode;
+
+    if (!N::DoesCamExist(g_shopCam)) g_shopCam = N::CreateCam("DEFAULT_SCRIPTED_CAMERA", TRUE);
+
+    Vector3 camPos = Rel(-3.6f, 3.2f, 1.1f);
+    Vector3 lookAt = Rel(0.0f, 0.0f, 0.2f);
+
+    if (!g_doorsOpen) N::SetVehicleDoorsShut(g_shopVeh, FALSE);
+
+    switch (mode) {
+    case 1: camPos = Rel(-1.2f, 4.0f, 0.8f);  lookAt = Rel(0.0f, 1.5f, 0.1f); break;
+    case 2: camPos = Rel(1.5f, -4.2f, 0.9f);  lookAt = Rel(0.0f, -1.5f, 0.1f); break;
+    case 3: camPos = Rel(-3.0f, 0.5f, 0.35f); lookAt = Rel(-0.8f, 0.8f, -0.1f); break;
+    case 4:
+        N::SetVehicleDoorOpen(g_shopVeh, 0, FALSE, FALSE);
+        camPos = Rel(-1.6f, -0.6f, 0.95f); lookAt = Rel(0.2f, 0.4f, 0.35f); break;
+    case 5:
+        N::SetVehicleDoorOpen(g_shopVeh, 4, FALSE, FALSE);
+        camPos = Rel(-1.4f, 3.2f, 1.45f); lookAt = Rel(0.0f, 1.4f, 0.3f); break;
+    case 6:
+        N::SetVehicleDoorOpen(g_shopVeh, 5, FALSE, FALSE);
+        camPos = Rel(0.8f, -3.6f, 1.35f); lookAt = Rel(0.0f, -1.6f, 0.35f); break;
+    default: break;
+    }
+
+    N::SetCamCoord(g_shopCam, camPos.x, camPos.y, camPos.z);
+    N::PointCamAtCoord(g_shopCam, lookAt.x, lookAt.y, lookAt.z);
+    N::SetCamFov(g_shopCam, 45.0f);
+    N::RenderScriptCams(TRUE, TRUE, 450, TRUE, FALSE);
+}
+
+// ============================================================================
+// SHOP FLOW
+// ============================================================================
+static int SlotCount(Vehicle v, int slot) {
+    if (slot == SLOT_LIVERY1) return N::GetVehicleLiveryCount(v);
+    if (slot == SLOT_LIVERY2) return N::GetVehicleLivery2Count(v);
+    return N::GetNumVehicleMods(v, slot);
+}
+static bool SlotHasStock(int slot) { return slot < SLOT_LIVERY1; }
+static int SlotBase(int slot) {
+    if (slot == SLOT_LIVERY1) return g_base.livery;
+    if (slot == SLOT_LIVERY2) return g_base.livery2;
+    return (slot >= 0 && slot < MOD_SLOTS) ? g_base.mods[slot] : -1;
+}
+static void SetSlotBase(int slot, int idx) {
+    if (slot == SLOT_LIVERY1) g_base.livery = idx;
+    else if (slot == SLOT_LIVERY2) g_base.livery2 = idx;
+    else if (slot >= 0 && slot < MOD_SLOTS) g_base.mods[slot] = idx;
+}
+static void SlotApply(Vehicle v, int slot, int idx) {
+    if (slot == SLOT_LIVERY1)      { if (idx >= 0) N::SetVehicleLivery(v, idx); }
+    else if (slot == SLOT_LIVERY2) { if (idx >= 0) N::SetVehicleLivery2(v, idx); }
+    else ApplyMod(v, slot, idx);
+}
+
+static bool GroupAvailable(int groupSlot) {
+    const std::vector<ModCategory>* kids = GroupChildren(groupSlot);
+    if (!kids) return false;
+    for (size_t i = 0; i < kids->size(); ++i)
+        if (SlotCount(g_shopVeh, (*kids)[i].slot) > 0) return true;
+    return false;
+}
+static bool CategoryAvailable(const ModCategory& c) {
+    if (IsGroupSlot(c.slot)) return GroupAvailable(c.slot);
+    if (c.slot < 0 || c.slot == 18) return true;      // specials and the turbo toggle are always usable
+    return SlotCount(g_shopVeh, c.slot) > 0;
+}
+
+static void RebuildVisibleCategories() {
+    g_visibleCategories.clear();
+    g_visibleAvail.clear();
+    if (!g_shopVeh) return;
+    N::SetVehicleModKit(g_shopVeh, 0);
+
+    bool hasUpgrade = !GetUpgradeTarget(g_shopVeh).empty();
+    for (const auto& cat : ALL_CATEGORIES) {
+        if (cat.slot == -100 && !hasUpgrade) continue;
+        bool avail = CategoryAvailable(cat);
+        if (!avail && !Cfg::kShowUnavailable) continue;
+        g_visibleCategories.push_back(cat);
+        g_visibleAvail.push_back(avail ? 1 : 0);
+    }
+    if (g_mainIdx >= (int)g_visibleCategories.size()) g_mainIdx = 0;
+}
+
+static void BuildModNames() {
+    g_modNames.clear();
+    int n = SlotCount(g_shopVeh, g_activeSlot);
+    for (int i = 0; i < n; ++i) {
+        std::string name;
+        if (g_activeSlot < SLOT_LIVERY1) {
+            const char* lbl = N::GetModTextLabel(g_shopVeh, g_activeSlot, i);
+            if (lbl && lbl[0] != '\0') {
+                const char* t = N::GetLabelText(lbl);
+                if (t && std::strcmp(t, "NULL") != 0) name = t;
+            }
+        }
+        if (name.empty()) name = std::string(g_activeSlot < SLOT_LIVERY1 ? "Option #" : "Livery ") + std::to_string(i + 1);
+        g_modNames.push_back(name);
+    }
+}
+
+// Writes what this exact vehicle supports to the log, so you can verify every
+// category (Interior, Engine Bay, Audio, Liveries, ...) per car.
+static void LogAvailability() {
+    if (!Cfg::kLog) return;
+    std::string have, none;
+    auto note = [&](const ModCategory& c) {
+        if (c.slot < 0 || c.slot == 18) return;
+        int n = SlotCount(g_shopVeh, c.slot);
+        std::string e = c.name + "(" + std::to_string(c.slot) + ")=" + std::to_string(n) + "  ";
+        if (n > 0) have += e; else none += e;
     };
+    for (size_t i = 0; i < ALL_CATEGORIES.size(); ++i) {
+        const ModCategory& c = ALL_CATEGORIES[i];
+        if (IsGroupSlot(c.slot)) {
+            const std::vector<ModCategory>* kids = GroupChildren(c.slot);
+            for (size_t k = 0; kids && k < kids->size(); ++k) note((*kids)[k]);
+        } else note(c);
+    }
+    Log("[Avail] " + g_vehName + " HAS: " + have);
+    Log("[Avail] " + g_vehName + " NONE: " + none);
+}
 
-    LoadStage loadStage = STAGE_WAIT_GAMEPLAY;
-    bool interiorActivated = false;
-    bool interiorPinned = false;
-    bool doorModelRequested = false;
-    bool doorCurrentlyOpen = false;
-    bool doorUnstreamedUnlocked = false;
-    bool readyNotified = false;
-    int  interiorId = 0;
-    Blip bennysBlip = 0;
-    Hash doorSystemHash = 0;
-    int  gameplayReadyAt = 0;
-    int  stageWaitUntil = 0;
-    int  nextDoorUpdateAt = 0;
-    int  nextInteriorCheckAt = 0;
+static void ConvertToBennysCustom() {
+    std::string targetName = GetUpgradeTarget(g_shopVeh);
+    if (targetName.empty()) return;
 
-    void EnsureBlip() {
-        if (!Nat::DOES_BLIP_EXIST(bennysBlip)) {
-            bennysBlip = Nat::ADD_BLIP_FOR_COORD(BLIP_X, BLIP_Y, BLIP_Z);
-            Nat::SET_BLIP_SPRITE(bennysBlip, 446); // Benny's Original Motor Works
-            Nat::SET_BLIP_COLOUR(bennysBlip, 5);   // Yellow/Gold
-            Nat::SET_BLIP_AS_SHORT_RANGE(bennysBlip, TRUE);
-            Nat::BEGIN_TEXT_COMMAND_SET_BLIP_NAME("STRING");
-            Nat::ADD_TEXT_COMPONENT_SUBSTRING_PLAYER_NAME("Benny's Original Motor Works");
-            Nat::END_TEXT_COMMAND_SET_BLIP_NAME(bennysBlip);
-        }
+    Hash th = H(targetName.c_str());
+    if (!TryCharge(Cfg::kConvertCost)) return;
+
+    N::RequestModel(th);
+    DWORD t0 = GetTickCount();
+    while (!N::HasModelLoaded(th) && GetTickCount() - t0 < 3000) WAIT(10);
+    if (!N::HasModelLoaded(th)) {
+        Refund(Cfg::kConvertCost);
+        Notify("~r~That Benny's model isn't installed in your game.");
+        Log("[Convert] model failed to load: " + targetName);
+        return;
     }
 
-    int ProbeBennysInterior() {
-        int refId = Nat::GET_INTERIOR_AT_COORDS(REF_INT_X, REF_INT_Y, REF_INT_Z);
-        int shopId = Nat::GET_INTERIOR_AT_COORDS(SHOP_X, SHOP_Y, SHOP_Z);
-        int chosen = (refId != 0) ? refId : shopId;
-        if (chosen != 0 && Nat::IS_VALID_INTERIOR(chosen)) return chosen;
-        return 0;
+    std::string plate = N::GetVehicleNumberPlateText(g_shopVeh) ? N::GetVehicleNumberPlateText(g_shopVeh) : "";
+    Vehicle oldVeh = g_shopVeh;
+    Vehicle nv = N::CreateVehicle(th, WORKSHOP_POS.x, WORKSHOP_POS.y, WORKSHOP_POS.z, (float)Cfg::kShopHeading, FALSE, TRUE);
+    if (!nv) {
+        Refund(Cfg::kConvertCost);
+        N::SetModelAsNoLongerNeeded(th);
+        Notify("~r~Couldn't create the Benny's vehicle.");
+        return;
     }
 
-    bool IsBennysLoaded() {
-        if (Nat::IS_IPL_ACTIVE(BENNYS_PRIMARY_IPL) != FALSE) return true;
-        return ProbeBennysInterior() != 0;
+    N::SetEntityAsMissionEntity(nv, TRUE, TRUE);
+    N::SetVehicleModKit(nv, 0);
+    ApplySnap(nv, g_base);
+    if (!plate.empty()) N::SetVehicleNumberPlateText(nv, plate.c_str());
+    N::SetVehicleOnGroundProperly(nv);
+    N::FreezeEntityPosition(nv, TRUE);
+    N::SetVehicleEngineOn(nv, TRUE, TRUE, FALSE);
+    N::SetVehicleLights(nv, 2);
+    N::SetPedIntoVehicle(N::PlayerPedId(), nv, -1);
+
+    // DELETE_VEHICLE only works on mission entities the script owns.
+    N::SetEntityAsMissionEntity(oldVeh, TRUE, TRUE);
+    N::DeleteVehicle(&oldVeh);
+    N::SetModelAsNoLongerNeeded(th);
+
+    g_shopVeh = nv;
+    g_base = Capture(nv);
+    CacheVehicleName(nv);
+    g_camMode = -1;
+    Sfx("CAR_BIKE_UPGRADE", "HUD_AWARDS");
+    RebuildVisibleCategories();
+    Log("[Convert] converted to " + targetName);
+}
+
+static void EnterBennysWorkshop(Vehicle veh) {
+    N::SetEntityAsMissionEntity(veh, TRUE, TRUE);   // keep traffic cars from despawning while we use them
+    FadeOutWait(500);
+
+    g_shopVeh = veh;
+    g_inShop = true;
+    g_screen = SC_MAIN;
+    g_mainIdx = 0;
+    g_subIdx = 0;
+    g_doorsOpen = false;
+    g_camMode = -1;
+
+    N::SetEntityCoords(veh, WORKSHOP_POS.x, WORKSHOP_POS.y, WORKSHOP_POS.z, FALSE, FALSE, FALSE, TRUE);
+    N::SetEntityHeading(veh, (float)Cfg::kShopHeading);
+    N::FreezeEntityPosition(veh, TRUE);
+
+    int id = N::GetInteriorAtCoords(WORKSHOP_POS.x, WORKSHOP_POS.y, WORKSHOP_POS.z);
+    if (id != 0) N::PinInteriorInMemory(id);
+    WAIT(600);   // let the interior and collision stream in while the screen is black
+    N::SetVehicleOnGroundProperly(veh);
+    N::SetVehicleEngineOn(veh, TRUE, TRUE, FALSE);
+    N::SetVehicleLights(veh, 2);
+
+    g_base = Capture(veh);
+    g_neonPending = g_neonApplied = -1;
+    CacheVehicleName(veh);
+    RebuildVisibleCategories();
+    LogAvailability();
+    N::DisplayRadar(FALSE);
+    SetPreviewCamera(0);
+
+    WAIT(250);
+    N::DoScreenFadeIn(500);
+    Log("[Shop] entered, interior id " + std::to_string(id));
+}
+
+static void LeaveShopCommon() {
+    N::RenderScriptCams(FALSE, FALSE, 0, TRUE, FALSE);
+    if (N::DoesCamExist(g_shopCam)) { N::DestroyCam(g_shopCam, FALSE); g_shopCam = 0; }
+    N::DisplayRadar(TRUE);
+    g_inShop = false;
+    g_camMode = -1;
+}
+
+static void ExitBennysWorkshop() {
+    FadeOutWait(500);
+    RevertPreview();
+    LeaveShopCommon();
+
+    if (g_shopVeh && N::DoesEntityExist(g_shopVeh)) {
+        N::SetVehicleDoorsShut(g_shopVeh, TRUE);
+        N::FreezeEntityPosition(g_shopVeh, FALSE);
+        N::SetEntityCoords(g_shopVeh, SHOP_EXIT_POS.x, SHOP_EXIT_POS.y, SHOP_EXIT_POS.z, FALSE, FALSE, FALSE, TRUE);
+        N::SetEntityHeading(g_shopVeh, 0.0f);
+        N::SetVehicleOnGroundProperly(g_shopVeh);
     }
+    g_shopVeh = 0;
+    g_exitCooldown = GetTickCount() + 2000;
+    WAIT(250);
+    N::DoScreenFadeIn(500);
+    Log("[Shop] exited");
+}
 
-    void RequestAllBennysIplsOnce() {
-        const size_t count = sizeof(BENNYS_LOWRIDER_IPLS) / sizeof(BENNYS_LOWRIDER_IPLS[0]);
-        for (size_t i = 0; i < count; ++i) {
-            if (!Nat::IS_IPL_ACTIVE(BENNYS_LOWRIDER_IPLS[i])) {
-                Nat::REQUEST_IPL(BENNYS_LOWRIDER_IPLS[i]);
-            }
-        }
-    }
-
-    void ActivateInterior(int id) {
-        if (id == 0 || !Nat::IS_VALID_INTERIOR(id)) return;
-        Nat::DISABLE_INTERIOR(id, FALSE);
-        Nat::SET_INTERIOR_ACTIVE(id, TRUE);
-        Nat::PIN_INTERIOR_IN_MEMORY(id);
-        Nat::REFRESH_INTERIOR(id);
-        interiorId = id;
-        interiorActivated = true;
-        interiorPinned = true;
-    }
-
-    void StepMapLoader(int now) {
-        if (loadStage == STAGE_DONE) return;
-        if (Nat::GET_IS_LOADING_SCREEN_ACTIVE() || Nat::IS_PLAYER_SWITCH_IN_PROGRESS()) return;
-        if (!Nat::IS_PLAYER_PLAYING(Nat::PLAYER_ID())) return;
-
-        if (loadStage == STAGE_WAIT_GAMEPLAY) {
-            if (gameplayReadyAt == 0) {
-                gameplayReadyAt = now + 3000;
-                return;
-            }
-            if (now < gameplayReadyAt) return;
-            loadStage = STAGE_RUN_ON_ENTER_MP;
-        }
-
-        if (loadStage == STAGE_RUN_ON_ENTER_MP) {
-            if (IsBennysLoaded()) {
-                RequestAllBennysIplsOnce();
-                int id = ProbeBennysInterior();
-                if (id != 0) ActivateInterior(id);
-                loadStage = STAGE_DONE;
-                return;
-            }
-
-            // Pass 1 (one-shot): enable MP DLC maps + request Benny's 7 Lowrider IPLs
-            Nat::SET_INSTANCE_PRIORITY_MODE(1);
-            Nat::ON_ENTER_MP();
-            RequestAllBennysIplsOnce();
-            stageWaitUntil = now + 3500;
-            loadStage = STAGE_VERIFY_AFTER_MP;
-            return;
-        }
-
-        if (loadStage == STAGE_VERIFY_AFTER_MP) {
-            if (now < stageWaitUntil) return;
-
-            if (IsBennysLoaded()) {
-                RequestAllBennysIplsOnce();
-                int id = ProbeBennysInterior();
-                if (id != 0) ActivateInterior(id);
-                if (!readyNotified) {
-                    ShowNotification("~y~Benny's Original Motor Works~s~ is open.");
-                    readyNotified = true;
-                }
-                loadStage = STAGE_DONE;
-                return;
-            }
-
-            // Pass 2 (one-shot fallback): Rockstar's official GROUP_MAP_SP -> GROUP_MAP changeset swap
-            // Used by fm_deathmatch_creator & fm_race_creator to unload SP Strawberry shell & load Benny's
-            Nat::REVERT_CONTENT_CHANGESET_GROUP_FOR_ALL(GROUP_MAP_SP_HASH);
-            Nat::EXECUTE_CONTENT_CHANGESET_GROUP_FOR_ALL(GROUP_MAP_HASH);
-            Nat::SET_INSTANCE_PRIORITY_MODE(1);
-            RequestAllBennysIplsOnce();
-            stageWaitUntil = now + 3500;
-            loadStage = STAGE_VERIFY_AFTER_CHANGESET;
-            return;
-        }
-
-        if (loadStage == STAGE_VERIFY_AFTER_CHANGESET) {
-            if (now < stageWaitUntil) return;
-
-            RequestAllBennysIplsOnce();
-            int id = ProbeBennysInterior();
-            if (id != 0) ActivateInterior(id);
-            if (IsBennysLoaded() && !readyNotified) {
-                ShowNotification("~y~Benny's Original Motor Works~s~ is open.");
-                readyNotified = true;
-            }
-            // Latch permanently to STAGE_DONE so map reload natives NEVER loop or flicker textures
-            loadStage = STAGE_DONE;
-        }
-    }
-
-    void MaintainGarageDoor(const Vector3& playerPos, bool inShopMenu, int now) {
-        if (now < nextDoorUpdateAt) return;
-        nextDoorUpdateAt = now + 50; // 50ms throttle (no per-frame spam)
-
-        float distToDoor = Dist3D(playerPos, DOOR_X, DOOR_Y, DOOR_Z);
-
-        // Preload door model at 40m, release at 55m
-        if (distToDoor < 40.0f && !doorModelRequested) {
-            Nat::REQUEST_MODEL(DOOR_MODEL_HASH);
-            doorModelRequested = true;
-        } else if (distToDoor > 55.0f && doorModelRequested) {
-            Nat::SET_MODEL_AS_NO_LONGER_NEEDED(DOOR_MODEL_HASH);
-            doorModelRequested = false;
-            doorUnstreamedUnlocked = false;
-        }
-
-        if (distToDoor > 65.0f) return;
-
-        Ped ped = Nat::PLAYER_PED_ID();
-        bool inVeh = (Nat::IS_PED_IN_ANY_VEHICLE(ped, FALSE) != FALSE);
-        bool horn = false;
-        if (inVeh) {
-            Vehicle v = Nat::GET_VEHICLE_PED_IS_IN(ped, FALSE);
-            if (Nat::DOES_ENTITY_EXIST(v)) horn = (Nat::IS_HORN_ACTIVE(v) != FALSE);
-        }
-
-        bool shouldOpen = !inShopMenu && ((distToDoor < 18.0f && inVeh) || (distToDoor < 14.0f && horn) || distToDoor < 7.0f);
-
-        // Step 1: Ensure unstreamed door starts unlocked when player approaches
-        if (distToDoor < 35.0f && !doorUnstreamedUnlocked) {
-            Nat::SET_LOCKED_UNSTREAMED_IN_DOOR_OF_TYPE(DOOR_MODEL_HASH, DOOR_X, DOOR_Y, DOOR_Z, FALSE, 0.0f, 50.0f, 0.0f);
-            doorUnstreamedUnlocked = true;
-        } else if (shouldOpen != doorCurrentlyOpen) {
-            Nat::SET_LOCKED_UNSTREAMED_IN_DOOR_OF_TYPE(DOOR_MODEL_HASH, DOOR_X, DOOR_Y, DOOR_Z, shouldOpen ? FALSE : TRUE, 0.0f, 50.0f, 0.0f);
-        }
-
-        // Step 2: Find the game's real registered door hash first; only register a fallback if missing
-        if (doorSystemHash == 0 || !Nat::IS_DOOR_REGISTERED_WITH_SYSTEM(doorSystemHash)) {
-            Hash existingHash = 0;
-            if (Nat::DOOR_SYSTEM_FIND_EXISTING_DOOR(DOOR_X, DOOR_Y, DOOR_Z, DOOR_MODEL_HASH, &existingHash) && existingHash != 0) {
-                doorSystemHash = existingHash;
-            } else if (distToDoor < 30.0f && Nat::HAS_MODEL_LOADED(DOOR_MODEL_HASH)) {
-                Hash fallbackHash = Nat::GET_HASH_KEY("bennys_sp_main_door");
-                Nat::ADD_DOOR_TO_SYSTEM(fallbackHash, DOOR_MODEL_HASH, DOOR_X, DOOR_Y, DOOR_Z, FALSE, FALSE, TRUE);
-                Nat::DOOR_SYSTEM_SET_AUTOMATIC_DISTANCE(fallbackHash, 18.0f, FALSE, TRUE);
-                doorSystemHash = fallbackHash;
-            }
-        }
-
-        // Step 3: Only apply DoorSystem state changes once physics are loaded
-        if (doorSystemHash != 0 && Nat::DOOR_SYSTEM_GET_IS_PHYSICS_LOADED(doorSystemHash)) {
-            if (shouldOpen && !doorCurrentlyOpen) {
-                Nat::DOOR_SYSTEM_SET_DOOR_STATE(doorSystemHash, 0, FALSE, TRUE);
-                Nat::DOOR_SYSTEM_SET_OPEN_RATIO(doorSystemHash, 1.0f, FALSE, TRUE);
-                Nat::DOOR_SYSTEM_SET_HOLD_OPEN(doorSystemHash, TRUE);
-                doorCurrentlyOpen = true;
-            } else if (!shouldOpen && doorCurrentlyOpen && (inShopMenu || distToDoor > 20.0f)) {
-                Nat::DOOR_SYSTEM_SET_HOLD_OPEN(doorSystemHash, FALSE);
-                Nat::DOOR_SYSTEM_SET_OPEN_RATIO(doorSystemHash, 0.0f, FALSE, TRUE);
-                Nat::DOOR_SYSTEM_SET_DOOR_STATE(doorSystemHash, 1, FALSE, TRUE);
-                doorCurrentlyOpen = false;
-            }
-        }
-    }
-
-    void UpdateNearShop(const Vector3& playerPos, bool inShopMenu) {
-        int now = Nat::GET_GAME_TIMER();
-        EnsureBlip();
-        StepMapLoader(now);
-
-        float distToShop = Dist3D(playerPos, SHOP_X, SHOP_Y, SHOP_Z);
-
-        // Passive interior activation only (never calls ON_ENTER_MP or changeset swaps in a loop)
-        if (distToShop < 120.0f) {
-            if (now >= nextInteriorCheckAt) {
-                nextInteriorCheckAt = now + 1000;
-                int id = ProbeBennysInterior();
-                if (id != 0 && (!interiorActivated || interiorId != id)) {
-                    ActivateInterior(id);
-                }
-            }
-        } else if (distToShop > 200.0f && interiorPinned && Nat::IS_VALID_INTERIOR(interiorId)) {
-            Nat::UNPIN_INTERIOR(interiorId);
-            interiorPinned = false;
-            interiorActivated = false;
-        }
-
-        MaintainGarageDoor(playerPos, inShopMenu, now);
-    }
-};
+// Used if the player dies / the player object vanishes while inside.
+static void EmergencyCleanup() {
+    LeaveShopCommon();
+    if (g_shopVeh && N::DoesEntityExist(g_shopVeh)) N::FreezeEntityPosition(g_shopVeh, FALSE);
+    g_shopVeh = 0;
+    N::DoScreenFadeIn(300);
+    Log("[Shop] emergency cleanup");
+}
 
 // ============================================================================
-// 5. PREVIEW CAMERA CONTROLLER
+// MENU DRAWING
 // ============================================================================
-enum CamPreset {
-    CAM_DEFAULT = 0,
-    CAM_FRONT,
-    CAM_REAR,
-    CAM_ENGINE_BAY,
-    CAM_INTERIOR,
-    CAM_DASH_DIALS,
-    CAM_DOOR_SPEAKER,
-    CAM_TRUNK,
-    CAM_WHEELS,
-    CAM_SIDE,
-    CAM_ROOF
-};
-
-struct ShopCamera {
-    Cam cam = 0;
-    float orbitAngle = 35.0f;
-    float orbitDist = 4.6f;
-    float orbitHeight = 1.2f;
-    float lookZ = 0.35f;
-    CamPreset currentPreset = CAM_DEFAULT;
-
-    void Start(Vehicle veh) {
-        if (!Nat::DOES_CAM_EXIST(cam)) {
-            cam = Nat::CREATE_CAM("DEFAULT_SCRIPTED_CAMERA", TRUE);
-        }
-        SetPreset(CAM_DEFAULT, veh);
-        Nat::SET_CAM_ACTIVE(cam, TRUE);
-        Nat::RENDER_SCRIPT_CAMS(TRUE, TRUE, 600, TRUE, FALSE);
+static void DrawMenuText(const std::string& text, float x, float y, float scale, int r, int g, int b, bool rightAlign = false) {
+    N::SetTextFont(0);
+    N::SetTextScale(scale, scale);
+    N::SetTextColour(r, g, b, 255);
+    if (rightAlign) {
+        N::SetTextRightJustify(TRUE);
+        N::SetTextWrap(0.0f, x);
     }
+    N::BeginTextCommandDisplayText("STRING");
+    N::AddTextComponentString(text.c_str());
+    N::EndTextCommandDisplayText(x, y);
+}
 
-    void Stop() {
-        if (Nat::DOES_CAM_EXIST(cam)) {
-            Nat::RENDER_SCRIPT_CAMS(FALSE, TRUE, 500, TRUE, FALSE);
-            Nat::SET_CAM_ACTIVE(cam, FALSE);
-            Nat::DESTROY_CAM(cam, FALSE);
-            cam = 0;
-        }
-    }
+static void DrawMenuUI(const std::string& title, const std::vector<std::string>& items,
+                       const std::vector<std::string>& right, int selected) {
+    const float menuX = 0.14f, menuW = 0.24f, headerY = 0.08f, headerH = 0.07f, rowH = 0.034f;
+    const int maxVisible = 12;
 
-    void SetPreset(CamPreset preset, Vehicle veh) {
-        currentPreset = preset;
-        switch (preset) {
-            case CAM_DEFAULT:      orbitAngle = 35.0f;  orbitDist = 4.6f; orbitHeight = 1.25f; lookZ = 0.35f; break;
-            case CAM_FRONT:        orbitAngle = 12.0f;  orbitDist = 3.8f; orbitHeight = 0.85f; lookZ = 0.25f; break;
-            case CAM_REAR:         orbitAngle = 165.0f; orbitDist = 3.9f; orbitHeight = 0.95f; lookZ = 0.30f; break;
-            case CAM_ENGINE_BAY:   orbitAngle = 15.0f;  orbitDist = 2.7f; orbitHeight = 1.55f; lookZ = 0.35f; break;
-            case CAM_INTERIOR:     orbitAngle = 62.0f;  orbitDist = 2.1f; orbitHeight = 1.05f; lookZ = 0.45f; break;
-            case CAM_DASH_DIALS:   orbitAngle = 72.0f;  orbitDist = 1.75f;orbitHeight = 0.95f; lookZ = 0.48f; break;
-            case CAM_DOOR_SPEAKER: orbitAngle = 80.0f;  orbitDist = 2.4f; orbitHeight = 0.80f; lookZ = 0.25f; break;
-            case CAM_TRUNK:        orbitAngle = 175.0f; orbitDist = 2.8f; orbitHeight = 1.35f; lookZ = 0.35f; break;
-            case CAM_WHEELS:       orbitAngle = 75.0f;  orbitDist = 3.1f; orbitHeight = 0.45f; lookZ = -0.15f; break;
-            case CAM_SIDE:         orbitAngle = 88.0f;  orbitDist = 4.5f; orbitHeight = 0.95f; lookZ = 0.25f; break;
-            case CAM_ROOF:         orbitAngle = 40.0f;  orbitDist = 4.2f; orbitHeight = 2.25f; lookZ = 0.50f; break;
-        }
-        Update(veh, 0.0f);
-    }
+    N::DrawRect(menuX, headerY, menuW, headerH, 165, 25, 25, 240);
+    DrawMenuText("BENNY'S MOTOR WORKS", menuX - 0.11f, headerY - 0.022f, 0.45f, 255, 255, 255);
+    DrawMenuText(title, menuX - 0.11f, headerY + 0.008f, 0.28f, 230, 230, 230);
+    if (!g_vehName.empty()) DrawMenuText(g_vehName, menuX + 0.112f, headerY + 0.008f, 0.26f, 230, 230, 230, true);
 
-    void Update(Vehicle veh, float deltaYaw) {
-        if (!Nat::DOES_CAM_EXIST(cam) || !Nat::DOES_ENTITY_EXIST(veh)) return;
-        orbitAngle += deltaYaw;
-        if (orbitAngle > 360.0f) orbitAngle -= 360.0f;
-        if (orbitAngle < 0.0f)   orbitAngle += 360.0f;
+    int total = (int)items.size();
+    int start = 0;
+    if (selected >= maxVisible) start = selected - maxVisible + 1;
+    int end = (std::min)(total, start + maxVisible);
 
-        float rad = orbitAngle * 0.0174532925f;
-        float ox = std::sin(rad) * orbitDist;
-        float oy = std::cos(rad) * orbitDist;
-
-        Vector3 camPos = Nat::GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS(veh, ox, oy, orbitHeight);
-        Vector3 lookPos = Nat::GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS(veh, 0.0f, 0.0f, lookZ);
-        Nat::SET_CAM_COORD(cam, camPos.x, camPos.y, camPos.z);
-        Nat::POINT_CAM_AT_COORD(cam, lookPos.x, lookPos.y, lookPos.z);
-        Nat::SET_CAM_FOV(cam, 48.0f);
-    }
-};
-
-// ============================================================================
-// 6. MENU SYSTEM (Native GTA-style UI with Live Preview & Revert)
-// ============================================================================
-enum MenuId {
-    MENU_ROOT = 0,
-    MENU_UPGRADE,
-    MENU_ENGINE_BAY,
-    MENU_INTERIOR,
-    MENU_TRUNK_AUDIO,
-    MENU_BUMPERS,
-    MENU_CHASSIS,
-    MENU_LIGHTS,
-    MENU_NEON_LAYOUT,
-    MENU_NEON_COLOR,
-    MENU_XENON_COLOR,
-    MENU_RESPRAY,
-    MENU_RESPRAY_PRIMARY,
-    MENU_RESPRAY_SECONDARY,
-    MENU_COLOR_LIST,
-    MENU_WHEELS,
-    MENU_WHEEL_TYPE,
-    MENU_WHEEL_TIRES,
-    MENU_TIRE_SMOKE,
-    MENU_MOD_LIST,
-    MENU_LIVERY,
-    MENU_PLATES,
-    MENU_WINDOWS,
-    MENU_DOORS
-};
-
-enum ActionType {
-    ACT_NONE = 0,
-    ACT_OPEN_SUBMENU,
-    ACT_REPAIR,
-    ACT_UPGRADE_VEH,
-    ACT_OPEN_MOD_LIST,
-    ACT_APPLY_MOD,
-    ACT_TOGGLE_TURBO,
-    ACT_TOGGLE_XENON,
-    ACT_SET_XENON_COLOR,
-    ACT_TOGGLE_NEON_SIDE,
-    ACT_SET_NEON_ALL,
-    ACT_SET_NEON_COLOR,
-    ACT_OPEN_COLOR_LIST,
-    ACT_SET_COLOR,
-    ACT_OPEN_WHEEL_TYPE,
-    ACT_APPLY_WHEEL,
-    ACT_TOGGLE_CUSTOM_TIRES,
-    ACT_TOGGLE_BULLETPROOF,
-    ACT_SET_TIRE_SMOKE,
-    ACT_SET_LIVERY,
-    ACT_SET_PLATE,
-    ACT_SET_TINT,
-    ACT_TOGGLE_DOOR
-};
-
-struct MenuItem {
-    std::string label;
-    std::string rightText;
-    ActionType action = ACT_NONE;
-    int param1 = 0;
-    int param2 = 0;
-    int param3 = 0;
-    int price = 0;
-    bool equipped = false;
-    CamPreset camPreset = CAM_DEFAULT;
-};
-
-struct SavedPreviewState {
-    bool active = false;
-    int modType = -1;
-    int origMod = -1;
-    BOOL origVar = FALSE;
-    int origWheelType = 0;
-    int origPrimary = 0, origSecondary = 0;
-    int origPearl = 0, origWheelCol = 0;
-    int origTrimCol = 0, origDashCol = 0;
-    int origPlate = 0;
-    int origTint = 0;
-    int origLivery = 0;
-    int origXenonCol = -1;
-    int origNeonR = 0, origNeonG = 0, origNeonB = 0;
-    int origSmokeR = 255, origSmokeG = 255, origSmokeB = 255;
-    BOOL origSmokeOn = FALSE;
-};
-
-struct BennysWorkshop {
-    bool isOpen = false;
-    Vehicle veh = 0;
-    ShopCamera camera;
-    int exitCooldownUntil = 0;
-
-    struct StackFrame {
-        MenuId id;
-        std::string subtitle;
-        int param1;
-        int param2;
-        int selectedIdx;
-        int scrollOffset;
-    };
-    std::vector<StackFrame> stack;
-    std::vector<MenuItem> items;
-    MenuId currentMenu = MENU_ROOT;
-    std::string currentSubtitle = "MAIN MENU";
-    int currentParam1 = 0;
-    int currentParam2 = 0;
-    int selected = 0;
-    int scroll = 0;
-
-    SavedPreviewState saved;
-    int holdTimer = 0;
-
-    void CaptureState() {
-        if (!Nat::DOES_ENTITY_EXIST(veh)) return;
-        saved.active = true;
-        saved.origWheelType = Nat::GET_VEHICLE_WHEEL_TYPE(veh);
-        Nat::GET_VEHICLE_COLOURS(veh, &saved.origPrimary, &saved.origSecondary);
-        Nat::GET_VEHICLE_EXTRA_COLOURS(veh, &saved.origPearl, &saved.origWheelCol);
-        Nat::GET_VEHICLE_EXTRA_COLOUR_5(veh, &saved.origTrimCol);
-        Nat::GET_VEHICLE_EXTRA_COLOUR_6(veh, &saved.origDashCol);
-        saved.origPlate = Nat::GET_VEHICLE_NUMBER_PLATE_TEXT_INDEX(veh);
-        saved.origTint = Nat::GET_VEHICLE_WINDOW_TINT(veh);
-        saved.origLivery = Nat::GET_VEHICLE_LIVERY(veh);
-        saved.origXenonCol = Nat::GET_VEHICLE_XENON_LIGHTS_COLOR(veh);
-        Nat::GET_VEHICLE_NEON_LIGHTS_COLOUR(veh, &saved.origNeonR, &saved.origNeonG, &saved.origNeonB);
-        Nat::GET_VEHICLE_TYRE_SMOKE_COLOR(veh, &saved.origSmokeR, &saved.origSmokeG, &saved.origSmokeB);
-        saved.origSmokeOn = Nat::IS_TOGGLE_MOD_ON(veh, MOD_TIRESMOKE);
-        if (currentMenu == MENU_MOD_LIST || currentMenu == MENU_WHEEL_TYPE) {
-            saved.modType = currentParam1;
-            saved.origMod = Nat::GET_VEHICLE_MOD(veh, currentParam1);
-            saved.origVar = Nat::GET_VEHICLE_MOD_VARIATION(veh, currentParam1);
-        } else if (currentMenu == MENU_LIVERY && currentParam1 == 1) {
-            saved.modType = MOD_LIVERY;
-            saved.origMod = Nat::GET_VEHICLE_MOD(veh, MOD_LIVERY);
-            saved.origVar = FALSE;
+    for (int i = start; i < end; ++i) {
+        int row = i - start;
+        float y = headerY + (headerH * 0.5f) + (rowH * 0.5f) + (row * rowH);
+        bool sel = (i == selected);
+        bool hasRight = i < (int)right.size() && !right[i].empty();
+        if (sel) {
+            N::DrawRect(menuX, y, menuW, rowH, 245, 245, 245, 240);
+            DrawMenuText(items[i], menuX - 0.112f, y - 0.012f, 0.30f, 15, 15, 15);
+            if (hasRight) DrawMenuText(right[i], menuX + 0.112f, y - 0.012f, 0.28f, 15, 15, 15, true);
         } else {
-            saved.modType = -1;
+            N::DrawRect(menuX, y, menuW, rowH, 15, 15, 15, 205);
+            DrawMenuText(items[i], menuX - 0.112f, y - 0.012f, 0.30f, 240, 240, 240);
+            if (hasRight) DrawMenuText(right[i], menuX + 0.112f, y - 0.012f, 0.28f, 180, 180, 180, true);
         }
     }
 
-    void RevertPreview() {
-        if (!saved.active || !Nat::DOES_ENTITY_EXIST(veh)) return;
-        switch (currentMenu) {
-            case MENU_MOD_LIST:
-                if (saved.modType >= 0) {
-                    if (saved.origMod < 0) Nat::REMOVE_VEHICLE_MOD(veh, saved.modType);
-                    else Nat::SET_VEHICLE_MOD(veh, saved.modType, saved.origMod, saved.origVar);
-                }
-                break;
-            case MENU_WHEEL_TYPE:
-                Nat::SET_VEHICLE_WHEEL_TYPE(veh, saved.origWheelType);
-                if (saved.origMod < 0) Nat::REMOVE_VEHICLE_MOD(veh, saved.modType);
-                else Nat::SET_VEHICLE_MOD(veh, saved.modType, saved.origMod, saved.origVar);
-                break;
-            case MENU_COLOR_LIST:
-                Nat::SET_VEHICLE_COLOURS(veh, saved.origPrimary, saved.origSecondary);
-                Nat::SET_VEHICLE_EXTRA_COLOURS(veh, saved.origPearl, saved.origWheelCol);
-                Nat::SET_VEHICLE_EXTRA_COLOUR_5(veh, saved.origTrimCol);
-                Nat::SET_VEHICLE_EXTRA_COLOUR_6(veh, saved.origDashCol);
-                break;
-            case MENU_PLATES:
-                Nat::SET_VEHICLE_NUMBER_PLATE_TEXT_INDEX(veh, saved.origPlate);
-                break;
-            case MENU_WINDOWS:
-                Nat::SET_VEHICLE_WINDOW_TINT(veh, saved.origTint);
-                break;
-            case MENU_LIVERY:
-                if (currentParam1 == 1) {
-                    if (saved.origMod < 0) Nat::REMOVE_VEHICLE_MOD(veh, MOD_LIVERY);
-                    else Nat::SET_VEHICLE_MOD(veh, MOD_LIVERY, saved.origMod, FALSE);
-                } else {
-                    Nat::SET_VEHICLE_LIVERY(veh, saved.origLivery);
-                }
-                break;
-            case MENU_XENON_COLOR:
-                Nat::SET_VEHICLE_XENON_LIGHTS_COLOR(veh, saved.origXenonCol);
-                break;
-            case MENU_NEON_COLOR:
-                Nat::SET_VEHICLE_NEON_LIGHTS_COLOUR(veh, saved.origNeonR, saved.origNeonG, saved.origNeonB);
-                break;
-            case MENU_TIRE_SMOKE:
-                Nat::TOGGLE_VEHICLE_MOD(veh, MOD_TIRESMOKE, saved.origSmokeOn);
-                Nat::SET_VEHICLE_TYRE_SMOKE_COLOR(veh, saved.origSmokeR, saved.origSmokeG, saved.origSmokeB);
-                break;
-            default:
-                break;
-        }
-    }
-
-    void ApplyDoorsForCategory(CamPreset preset) {
-        if (!Nat::DOES_ENTITY_EXIST(veh)) return;
-        Nat::SET_VEHICLE_DOORS_SHUT(veh, FALSE);
-        if (preset == CAM_ENGINE_BAY) {
-            Nat::SET_VEHICLE_DOOR_OPEN(veh, 4, FALSE, FALSE); // Hood
-        } else if (preset == CAM_TRUNK) {
-            Nat::SET_VEHICLE_DOOR_OPEN(veh, 5, FALSE, FALSE); // Trunk
-        } else if (preset == CAM_DOOR_SPEAKER) {
-            Nat::SET_VEHICLE_DOOR_OPEN(veh, 0, FALSE, FALSE);
-            Nat::SET_VEHICLE_DOOR_OPEN(veh, 1, FALSE, FALSE);
-        } else if (preset == CAM_INTERIOR || preset == CAM_DASH_DIALS) {
-            Nat::SET_VEHICLE_DOOR_OPEN(veh, 0, FALSE, FALSE);
-        }
-    }
-
-    void AddModCategoryIfAvailable(const std::string& name, int modType, CamPreset cam) {
-        int count = Nat::GET_NUM_VEHICLE_MODS(veh, modType);
-        if (count > 0) {
-            MenuItem it;
-            it.label = name;
-            it.rightText = std::to_string(count) + " >";
-            it.action = ACT_OPEN_MOD_LIST;
-            it.param1 = modType;
-            it.camPreset = cam;
-            items.push_back(it);
-        }
-    }
-
-    bool HasAnyMod(const std::vector<int>& modTypes) {
-        for (int mt : modTypes) {
-            if (Nat::GET_NUM_VEHICLE_MODS(veh, mt) > 0) return true;
-        }
-        return false;
-    }
-
-    void BuildMenu() {
-        items.clear();
-        if (!Nat::DOES_ENTITY_EXIST(veh)) return;
-        Nat::SET_VEHICLE_MOD_KIT(veh, 0);
-
-        Hash vehModel = Nat::GET_ENTITY_MODEL(veh);
-        bool isBike = (Nat::IS_THIS_MODEL_A_BIKE(vehModel) != FALSE);
-
-        switch (currentMenu) {
-        case MENU_ROOT: {
-            currentSubtitle = "CATEGORIES";
-            if (Nat::IS_VEHICLE_DAMAGED(veh) || Nat::GET_VEHICLE_ENGINE_HEALTH(veh) < 990.0f || Nat::GET_VEHICLE_BODY_HEALTH(veh) < 990.0f) {
-                MenuItem it;
-                it.label = "Repair Vehicle";
-                it.price = 250;
-                it.rightText = FormatMoney(it.price);
-                it.action = ACT_REPAIR;
-                items.push_back(it);
-            }
-
-            bool hasUpgrade = false;
-            for (int i = 0; i < (int)(sizeof(BENNYS_UPGRADES) / sizeof(BENNYS_UPGRADES[0])); ++i) {
-                if (vehModel == Nat::GET_HASH_KEY(BENNYS_UPGRADES[i].baseModel)) {
-                    Hash target = Nat::GET_HASH_KEY(BENNYS_UPGRADES[i].targetModel);
-                    if (Nat::IS_MODEL_IN_CDIMAGE(target) && Nat::IS_MODEL_VALID(target)) {
-                        hasUpgrade = true;
-                        break;
-                    }
-                }
-            }
-            if (hasUpgrade) {
-                MenuItem it;
-                it.label = "~y~Upgrade (Benny's Custom)~s~";
-                it.rightText = ">";
-                it.action = ACT_OPEN_SUBMENU;
-                it.param1 = MENU_UPGRADE;
-                items.push_back(it);
-            }
-
-            if (HasAnyMod({MOD_ENGINEBLOCK, MOD_AIRFILTER, MOD_STRUTS})) {
-                MenuItem it;
-                it.label = "Engine Bay & Filters";
-                it.rightText = ">";
-                it.action = ACT_OPEN_SUBMENU;
-                it.param1 = MENU_ENGINE_BAY;
-                it.camPreset = CAM_ENGINE_BAY;
-                items.push_back(it);
-            }
-
-            {
-                MenuItem it;
-                it.label = "Interior";
-                it.rightText = ">";
-                it.action = ACT_OPEN_SUBMENU;
-                it.param1 = MENU_INTERIOR;
-                it.camPreset = CAM_INTERIOR;
-                items.push_back(it);
-            }
-
-            if (HasAnyMod({MOD_SPEAKERS, MOD_TRUNK})) {
-                MenuItem it;
-                it.label = "Trunk & Audio";
-                it.rightText = ">";
-                it.action = ACT_OPEN_SUBMENU;
-                it.param1 = MENU_TRUNK_AUDIO;
-                it.camPreset = CAM_TRUNK;
-                items.push_back(it);
-            }
-
-            AddModCategoryIfAvailable("Hydraulics", MOD_HYDRAULICS, CAM_SIDE);
-
-            int modLivCount = Nat::GET_NUM_VEHICLE_MODS(veh, MOD_LIVERY);
-            int texLivCount = Nat::GET_VEHICLE_LIVERY_COUNT(veh);
-            if (modLivCount > 0 || texLivCount > 0) {
-                MenuItem it;
-                it.label = "Liveries";
-                it.rightText = std::to_string((std::max)(modLivCount, texLivCount)) + " >";
-                it.action = ACT_OPEN_SUBMENU;
-                it.param1 = MENU_LIVERY;
-                it.param2 = (modLivCount > 0) ? 1 : 0;
-                it.camPreset = CAM_DEFAULT;
-                items.push_back(it);
-            }
-
-            AddModCategoryIfAvailable("Armor", MOD_ARMOR, CAM_DEFAULT);
-            AddModCategoryIfAvailable("Brakes", MOD_BRAKES, CAM_WHEELS);
-
-            if (HasAnyMod({MOD_FRONTBUMPER, MOD_REARBUMPER})) {
-                MenuItem it;
-                it.label = "Bumpers";
-                it.rightText = ">";
-                it.action = ACT_OPEN_SUBMENU;
-                it.param1 = MENU_BUMPERS;
-                it.camPreset = CAM_FRONT;
-                items.push_back(it);
-            }
-
-            if (HasAnyMod({MOD_FRAME, MOD_FENDER, MOD_RIGHTFENDER, MOD_ARCHCOVER, MOD_AERIALS, MOD_TRIM, MOD_TANK, MOD_WINDOWS, MOD_PLATEHOLDER, MOD_VANITYPLATES})) {
-                MenuItem it;
-                it.label = "Chassis & Bodywork";
-                it.rightText = ">";
-                it.action = ACT_OPEN_SUBMENU;
-                it.param1 = MENU_CHASSIS;
-                it.camPreset = CAM_DEFAULT;
-                items.push_back(it);
-            }
-
-            AddModCategoryIfAvailable("Engine", MOD_ENGINE, CAM_ENGINE_BAY);
-            AddModCategoryIfAvailable("Exhaust", MOD_EXHAUST, CAM_REAR);
-            AddModCategoryIfAvailable("Grille", MOD_GRILLE, CAM_FRONT);
-            AddModCategoryIfAvailable("Hood", MOD_HOOD, CAM_FRONT);
-            AddModCategoryIfAvailable("Horn", MOD_HORNS, CAM_DEFAULT);
-
-            {
-                MenuItem it; it.label = "Lights"; it.rightText = ">"; it.action = ACT_OPEN_SUBMENU; it.param1 = MENU_LIGHTS; it.camPreset = CAM_FRONT;
-                items.push_back(it);
-            }
-            {
-                MenuItem it; it.label = "Plates"; it.rightText = ">"; it.action = ACT_OPEN_SUBMENU; it.param1 = MENU_PLATES; it.camPreset = CAM_REAR;
-                items.push_back(it);
-            }
-            {
-                MenuItem it; it.label = "Respray"; it.rightText = ">"; it.action = ACT_OPEN_SUBMENU; it.param1 = MENU_RESPRAY; it.camPreset = CAM_DEFAULT;
-                items.push_back(it);
-            }
-
-            AddModCategoryIfAvailable("Roof", MOD_ROOF, CAM_ROOF);
-            AddModCategoryIfAvailable("Skirts", MOD_SIDESKIRT, CAM_SIDE);
-            AddModCategoryIfAvailable("Spoiler", MOD_SPOILER, CAM_REAR);
-            AddModCategoryIfAvailable("Suspension", MOD_SUSPENSION, CAM_SIDE);
-            AddModCategoryIfAvailable("Transmission", MOD_TRANSMISSION, CAM_DEFAULT);
-
-            {
-                MenuItem it;
-                bool on = Nat::IS_TOGGLE_MOD_ON(veh, MOD_TURBO) != FALSE;
-                it.label = "Turbo Tuning";
-                it.price = on ? 0 : 50000;
-                it.equipped = on;
-                it.rightText = on ? "INSTALLED" : FormatMoney(50000);
-                it.action = ACT_TOGGLE_TURBO;
-                it.camPreset = CAM_ENGINE_BAY;
-                items.push_back(it);
-            }
-            {
-                MenuItem it; it.label = "Wheels"; it.rightText = ">"; it.action = ACT_OPEN_SUBMENU; it.param1 = MENU_WHEELS; it.camPreset = CAM_WHEELS;
-                items.push_back(it);
-            }
-            if (!isBike) {
-                MenuItem it; it.label = "Windows"; it.rightText = ">"; it.action = ACT_OPEN_SUBMENU; it.param1 = MENU_WINDOWS; it.camPreset = CAM_SIDE;
-                items.push_back(it);
-            }
-            {
-                MenuItem it; it.label = "Vehicle Doors"; it.rightText = ">"; it.action = ACT_OPEN_SUBMENU; it.param1 = MENU_DOORS; it.camPreset = CAM_DEFAULT;
-                items.push_back(it);
-            }
-            break;
-        }
-
-        case MENU_UPGRADE: {
-            currentSubtitle = "BENNY'S CONVERSION";
-            for (int i = 0; i < (int)(sizeof(BENNYS_UPGRADES) / sizeof(BENNYS_UPGRADES[0])); ++i) {
-                if (vehModel == Nat::GET_HASH_KEY(BENNYS_UPGRADES[i].baseModel)) {
-                    Hash target = Nat::GET_HASH_KEY(BENNYS_UPGRADES[i].targetModel);
-                    if (Nat::IS_MODEL_IN_CDIMAGE(target) && Nat::IS_MODEL_VALID(target)) {
-                        MenuItem it;
-                        it.label = BENNYS_UPGRADES[i].displayName;
-                        it.price = BENNYS_UPGRADES[i].price;
-                        it.rightText = FormatMoney(it.price);
-                        it.action = ACT_UPGRADE_VEH;
-                        it.param1 = i;
-                        it.camPreset = CAM_DEFAULT;
-                        items.push_back(it);
-                    }
-                }
-            }
-            break;
-        }
-
-        case MENU_ENGINE_BAY: {
-            currentSubtitle = "ENGINE BAY & FILTERS";
-            AddModCategoryIfAvailable("Engine Block", MOD_ENGINEBLOCK, CAM_ENGINE_BAY);
-            AddModCategoryIfAvailable("Air Filters", MOD_AIRFILTER, CAM_ENGINE_BAY);
-            AddModCategoryIfAvailable("Struts", MOD_STRUTS, CAM_ENGINE_BAY);
-            break;
-        }
-
-        case MENU_INTERIOR: {
-            currentSubtitle = "INTERIOR";
-            AddModCategoryIfAvailable("Trim Design", MOD_TRIMDESIGN, CAM_INTERIOR);
-            AddModCategoryIfAvailable("Ornaments", MOD_ORNAMENTS, CAM_DASH_DIALS);
-            AddModCategoryIfAvailable("Dashboard", MOD_DASHBOARD, CAM_DASH_DIALS);
-            AddModCategoryIfAvailable("Dial Design", MOD_DIALDESIGN, CAM_DASH_DIALS);
-            AddModCategoryIfAvailable("Door Speakers", MOD_DOORSPEAKERS, CAM_DOOR_SPEAKER);
-            AddModCategoryIfAvailable("Seats", MOD_SEATS, CAM_INTERIOR);
-            AddModCategoryIfAvailable("Steering Wheels", MOD_STEERINGWHEELS, CAM_DASH_DIALS);
-            AddModCategoryIfAvailable("Shifter Levers", MOD_SHIFTERLEVERS, CAM_INTERIOR);
-            AddModCategoryIfAvailable("Plaques", MOD_PLAQUES, CAM_INTERIOR);
-
-            {
-                MenuItem it; it.label = "Trim Color"; it.rightText = ">"; it.action = ACT_OPEN_COLOR_LIST; it.param1 = 4; it.param2 = 0; it.camPreset = CAM_INTERIOR;
-                items.push_back(it);
-            }
-            {
-                MenuItem it; it.label = "Dashboard / Dial Color"; it.rightText = ">"; it.action = ACT_OPEN_COLOR_LIST; it.param1 = 5; it.param2 = 0; it.camPreset = CAM_DASH_DIALS;
-                items.push_back(it);
-            }
-            break;
-        }
-
-        case MENU_TRUNK_AUDIO: {
-            currentSubtitle = "TRUNK & AUDIO";
-            AddModCategoryIfAvailable("Speakers / Subwoofers", MOD_SPEAKERS, CAM_TRUNK);
-            AddModCategoryIfAvailable("Trunk", MOD_TRUNK, CAM_TRUNK);
-            break;
-        }
-
-        case MENU_BUMPERS: {
-            currentSubtitle = "BUMPERS";
-            AddModCategoryIfAvailable("Front Bumper", MOD_FRONTBUMPER, CAM_FRONT);
-            AddModCategoryIfAvailable("Rear Bumper", MOD_REARBUMPER, CAM_REAR);
-            break;
-        }
-
-        case MENU_CHASSIS: {
-            currentSubtitle = "CHASSIS & BODYWORK";
-            AddModCategoryIfAvailable("Roll Cage / Frame", MOD_FRAME, CAM_INTERIOR);
-            AddModCategoryIfAvailable("Left Fender", MOD_FENDER, CAM_SIDE);
-            AddModCategoryIfAvailable("Right Fender", MOD_RIGHTFENDER, CAM_SIDE);
-            AddModCategoryIfAvailable("Arch Covers", MOD_ARCHCOVER, CAM_WHEELS);
-            AddModCategoryIfAvailable("Aerials", MOD_AERIALS, CAM_REAR);
-            AddModCategoryIfAvailable("Exterior Trim", MOD_TRIM, CAM_DEFAULT);
-            AddModCategoryIfAvailable("Fuel Tank", MOD_TANK, CAM_SIDE);
-            AddModCategoryIfAvailable("Doors / Windows", MOD_WINDOWS, CAM_SIDE);
-            AddModCategoryIfAvailable("Plate Holders", MOD_PLATEHOLDER, CAM_FRONT);
-            AddModCategoryIfAvailable("Vanity Plates", MOD_VANITYPLATES, CAM_FRONT);
-            break;
-        }
-
-        case MENU_LIGHTS: {
-            currentSubtitle = "LIGHTS";
-            {
-                bool xenon = Nat::IS_TOGGLE_MOD_ON(veh, MOD_XENON) != FALSE;
-                MenuItem it; it.label = "Xenon Headlights"; it.price = xenon ? 0 : 7500; it.equipped = xenon; it.rightText = xenon ? "INSTALLED" : FormatMoney(7500); it.action = ACT_TOGGLE_XENON; it.camPreset = CAM_FRONT;
-                items.push_back(it);
-            }
-            {
-                MenuItem it; it.label = "Headlight Color (Xenon)"; it.rightText = ">"; it.action = ACT_OPEN_SUBMENU; it.param1 = MENU_XENON_COLOR; it.camPreset = CAM_FRONT;
-                items.push_back(it);
-            }
-            {
-                MenuItem it; it.label = "Neon Layout"; it.rightText = ">"; it.action = ACT_OPEN_SUBMENU; it.param1 = MENU_NEON_LAYOUT; it.camPreset = CAM_DEFAULT;
-                items.push_back(it);
-            }
-            {
-                MenuItem it; it.label = "Neon Color"; it.rightText = ">"; it.action = ACT_OPEN_SUBMENU; it.param1 = MENU_NEON_COLOR; it.camPreset = CAM_DEFAULT;
-                items.push_back(it);
-            }
-            break;
-        }
-
-        case MENU_XENON_COLOR: {
-            currentSubtitle = "HEADLIGHT COLOR";
-            int cur = Nat::GET_VEHICLE_XENON_LIGHTS_COLOR(veh);
-            for (int i = 0; i < (int)(sizeof(XENON_COLORS) / sizeof(XENON_COLORS[0])); ++i) {
-                MenuItem it;
-                it.label = XENON_COLORS[i].name;
-                it.price = XENON_COLORS[i].price;
-                it.equipped = (cur == XENON_COLORS[i].id);
-                it.rightText = it.equipped ? "[EQUIPPED]" : FormatMoney(it.price);
-                it.action = ACT_SET_XENON_COLOR;
-                it.param1 = XENON_COLORS[i].id;
-                it.camPreset = CAM_FRONT;
-                items.push_back(it);
-            }
-            break;
-        }
-
-        case MENU_NEON_LAYOUT: {
-            currentSubtitle = "NEON LAYOUT";
-            {
-                MenuItem it; it.label = "Enable All Neons"; it.price = 10000; it.rightText = FormatMoney(10000); it.action = ACT_SET_NEON_ALL; it.param1 = 1;
-                items.push_back(it);
-            }
-            {
-                MenuItem it; it.label = "Disable All Neons"; it.price = 0; it.rightText = "FREE"; it.action = ACT_SET_NEON_ALL; it.param1 = 0;
-                items.push_back(it);
-            }
-            const char* sides[4] = {"Left Neon", "Right Neon", "Front Neon", "Back Neon"};
-            for (int i = 0; i < 4; ++i) {
-                bool on = Nat::IS_VEHICLE_NEON_LIGHT_ENABLED(veh, i) != FALSE;
-                MenuItem it; it.label = sides[i]; it.price = on ? 0 : 2500; it.equipped = on; it.rightText = on ? "ON" : "OFF"; it.action = ACT_TOGGLE_NEON_SIDE; it.param1 = i;
-                items.push_back(it);
-            }
-            break;
-        }
-
-        case MENU_NEON_COLOR: {
-            currentSubtitle = "NEON COLOR";
-            for (int i = 0; i < (int)(sizeof(NEON_AND_SMOKE_COLORS) / sizeof(NEON_AND_SMOKE_COLORS[0])) - 1; ++i) {
-                MenuItem it; it.label = NEON_AND_SMOKE_COLORS[i].name; it.price = NEON_AND_SMOKE_COLORS[i].price; it.rightText = FormatMoney(it.price); it.action = ACT_SET_NEON_COLOR; it.param1 = i;
-                items.push_back(it);
-            }
-            break;
-        }
-
-        case MENU_RESPRAY: {
-            currentSubtitle = "RESPRAY";
-            auto addSub = [&](const char* lbl, MenuId id, int p1, int p2, CamPreset cam) {
-                MenuItem it;
-                it.label = lbl;
-                it.rightText = ">";
-                it.action = (id == MENU_COLOR_LIST) ? ACT_OPEN_COLOR_LIST : ACT_OPEN_SUBMENU;
-                it.param1 = (id == MENU_COLOR_LIST) ? p1 : (int)id;
-                it.param2 = p2;
-                it.camPreset = cam;
-                items.push_back(it);
-            };
-            addSub("Primary Color", MENU_RESPRAY_PRIMARY, 0, 0, CAM_DEFAULT);
-            addSub("Secondary Color", MENU_RESPRAY_SECONDARY, 0, 0, CAM_DEFAULT);
-            addSub("Pearlescent Color", MENU_COLOR_LIST, 2, 0, CAM_DEFAULT);
-            addSub("Trim Color", MENU_COLOR_LIST, 4, 0, CAM_INTERIOR);
-            addSub("Dashboard Color", MENU_COLOR_LIST, 5, 0, CAM_DASH_DIALS);
-            break;
-        }
-
-        case MENU_RESPRAY_PRIMARY:
-        case MENU_RESPRAY_SECONDARY: {
-            int target = (currentMenu == MENU_RESPRAY_PRIMARY) ? 0 : 1;
-            currentSubtitle = (target == 0) ? "PRIMARY COLOR" : "SECONDARY COLOR";
-            const char* groups[3] = {"Classic / Metallic", "Matte", "Metals & Chrome"};
-            for (int g = 0; g < 3; ++g) {
-                MenuItem it; it.label = groups[g]; it.rightText = ">"; it.action = ACT_OPEN_COLOR_LIST; it.param1 = target; it.param2 = g; it.camPreset = CAM_DEFAULT;
-                items.push_back(it);
-            }
-            break;
-        }
-
-        case MENU_COLOR_LIST: {
-            int target = currentParam1;
-            int group = currentParam2;
-            const ColorEntry* list = COLORS_CLASSIC;
-            int count = (int)(sizeof(COLORS_CLASSIC) / sizeof(COLORS_CLASSIC[0]));
-            if (group == 1) { list = COLORS_MATTE; count = (int)(sizeof(COLORS_MATTE) / sizeof(COLORS_MATTE[0])); }
-            else if (group == 2) { list = COLORS_METALS; count = (int)(sizeof(COLORS_METALS) / sizeof(COLORS_METALS[0])); }
-
-            int curVal = -1;
-            int p = 0, s = 0, pe = 0, wh = 0, tr = 0, da = 0;
-            Nat::GET_VEHICLE_COLOURS(veh, &p, &s);
-            Nat::GET_VEHICLE_EXTRA_COLOURS(veh, &pe, &wh);
-            Nat::GET_VEHICLE_EXTRA_COLOUR_5(veh, &tr);
-            Nat::GET_VEHICLE_EXTRA_COLOUR_6(veh, &da);
-            if (target == 0) curVal = p;
-            else if (target == 1) curVal = s;
-            else if (target == 2) curVal = pe;
-            else if (target == 3) curVal = wh;
-            else if (target == 4) curVal = tr;
-            else if (target == 5) curVal = da;
-
-            for (int i = 0; i < count; ++i) {
-                MenuItem it;
-                it.label = list[i].name;
-                it.price = list[i].price;
-                it.equipped = (curVal == list[i].id);
-                it.rightText = it.equipped ? "[EQUIPPED]" : FormatMoney(it.price);
-                it.action = ACT_SET_COLOR;
-                it.param1 = target;
-                it.param2 = list[i].id;
-                items.push_back(it);
-            }
-            break;
-        }
-
-        case MENU_WHEELS: {
-            currentSubtitle = "WHEELS";
-            if (isBike) {
-                MenuItem f; f.label = "Front Wheel"; f.rightText = ">"; f.action = ACT_OPEN_WHEEL_TYPE; f.param1 = MOD_FRONTWHEELS; f.param2 = 6; f.camPreset = CAM_WHEELS;
-                items.push_back(f);
-                MenuItem r; r.label = "Rear Wheel"; r.rightText = ">"; r.action = ACT_OPEN_WHEEL_TYPE; r.param1 = MOD_BACKWHEELS; r.param2 = 6; r.camPreset = CAM_WHEELS;
-                items.push_back(r);
-            } else {
-                for (int i = 0; i < (int)(sizeof(WHEEL_CATEGORIES) / sizeof(WHEEL_CATEGORIES[0])); ++i) {
-                    MenuItem it; it.label = WHEEL_CATEGORIES[i].name; it.rightText = ">"; it.action = ACT_OPEN_WHEEL_TYPE; it.param1 = MOD_FRONTWHEELS; it.param2 = WHEEL_CATEGORIES[i].wheelType; it.camPreset = CAM_WHEELS;
-                    items.push_back(it);
-                }
-            }
-            {
-                MenuItem it; it.label = "Wheel Color"; it.rightText = ">"; it.action = ACT_OPEN_COLOR_LIST; it.param1 = 3; it.param2 = 0; it.camPreset = CAM_WHEELS;
-                items.push_back(it);
-            }
-            {
-                MenuItem it; it.label = "Tires & Smoke"; it.rightText = ">"; it.action = ACT_OPEN_SUBMENU; it.param1 = MENU_WHEEL_TIRES; it.camPreset = CAM_WHEELS;
-                items.push_back(it);
-            }
-            break;
-        }
-
-        case MENU_WHEEL_TYPE: {
-            int slot = currentParam1;
-            int wType = currentParam2;
-            int prevType = Nat::GET_VEHICLE_WHEEL_TYPE(veh);
-            int curMod = Nat::GET_VEHICLE_MOD(veh, slot);
-            Nat::SET_VEHICLE_WHEEL_TYPE(veh, wType);
-            int count = Nat::GET_NUM_VEHICLE_MODS(veh, slot);
-
-            MenuItem stock;
-            stock.label = "Stock Wheels";
-            stock.price = 0;
-            stock.equipped = (curMod == -1);
-            stock.rightText = stock.equipped ? "[EQUIPPED]" : "FREE";
-            stock.action = ACT_APPLY_WHEEL;
-            stock.param1 = slot;
-            stock.param2 = -1;
-            stock.param3 = wType;
-            items.push_back(stock);
-
-            for (int i = 0; i < count; ++i) {
-                const char* raw = Nat::GET_MOD_TEXT_LABEL(veh, slot, i);
-                MenuItem it;
-                it.label = SafeLabel(raw, "Rim #" + std::to_string(i + 1));
-                it.price = (wType == 8 || wType == 9) ? (4500 + i * 250) : (2500 + i * 150);
-                it.equipped = (prevType == wType && curMod == i);
-                it.rightText = it.equipped ? "[EQUIPPED]" : FormatMoney(it.price);
-                it.action = ACT_APPLY_WHEEL;
-                it.param1 = slot;
-                it.param2 = i;
-                it.param3 = wType;
-                items.push_back(it);
-            }
-            Nat::SET_VEHICLE_WHEEL_TYPE(veh, prevType);
-            break;
-        }
-
-        case MENU_WHEEL_TIRES: {
-            currentSubtitle = "TIRES";
-            {
-                bool custom = Nat::GET_VEHICLE_MOD_VARIATION(veh, MOD_FRONTWHEELS) != FALSE;
-                MenuItem it; it.label = "Custom Tires (Lettering / Whitewall)"; it.price = custom ? 0 : 5000; it.equipped = custom; it.rightText = custom ? "ON" : FormatMoney(5000); it.action = ACT_TOGGLE_CUSTOM_TIRES;
-                items.push_back(it);
-            }
-            {
-                bool bp = Nat::GET_VEHICLE_TYRES_CAN_BURST(veh) == FALSE;
-                MenuItem it; it.label = "Bulletproof Tires"; it.price = bp ? 0 : 25000; it.equipped = bp; it.rightText = bp ? "INSTALLED" : FormatMoney(25000); it.action = ACT_TOGGLE_BULLETPROOF;
-                items.push_back(it);
-            }
-            {
-                MenuItem it; it.label = "Tire Smoke Color"; it.rightText = ">"; it.action = ACT_OPEN_SUBMENU; it.param1 = MENU_TIRE_SMOKE;
-                items.push_back(it);
-            }
-            break;
-        }
-
-        case MENU_TIRE_SMOKE: {
-            currentSubtitle = "TIRE SMOKE";
-            for (int i = 0; i < (int)(sizeof(NEON_AND_SMOKE_COLORS) / sizeof(NEON_AND_SMOKE_COLORS[0])); ++i) {
-                MenuItem it; it.label = NEON_AND_SMOKE_COLORS[i].name; it.price = NEON_AND_SMOKE_COLORS[i].price; it.rightText = FormatMoney(it.price); it.action = ACT_SET_TIRE_SMOKE; it.param1 = i;
-                items.push_back(it);
-            }
-            break;
-        }
-
-        case MENU_MOD_LIST: {
-            int modType = currentParam1;
-            int count = Nat::GET_NUM_VEHICLE_MODS(veh, modType);
-            int cur = Nat::GET_VEHICLE_MOD(veh, modType);
-
-            MenuItem stock;
-            stock.label = (modType == MOD_ARMOR) ? "None" : "Stock";
-            stock.price = 0;
-            stock.equipped = (cur == -1);
-            stock.rightText = stock.equipped ? "[EQUIPPED]" : "FREE";
-            stock.action = ACT_APPLY_MOD;
-            stock.param1 = modType;
-            stock.param2 = -1;
-            items.push_back(stock);
-
-            for (int i = 0; i < count; ++i) {
-                std::string name;
-                if (modType == MOD_HORNS && i < (int)(sizeof(HORN_NAMES) / sizeof(HORN_NAMES[0]))) {
-                    name = HORN_NAMES[i];
-                } else if (modType == MOD_ARMOR) {
-                    name = "Armor Upgrade " + std::to_string((i + 1) * 20) + "%";
-                } else if (modType == MOD_ENGINE) {
-                    name = "EMS Upgrade, Level " + std::to_string(i + 1);
-                } else if (modType == MOD_BRAKES) {
-                    const char* bNames[4] = {"Street Brakes", "Sport Brakes", "Race Brakes", "Super Brakes"};
-                    name = (i < 4) ? bNames[i] : ("Brakes Level " + std::to_string(i + 1));
-                } else if (modType == MOD_TRANSMISSION) {
-                    const char* tNames[4] = {"Street Transmission", "Sports Transmission", "Race Transmission", "Super Transmission"};
-                    name = (i < 4) ? tNames[i] : ("Transmission Level " + std::to_string(i + 1));
-                } else if (modType == MOD_SUSPENSION) {
-                    const char* sNames[5] = {"Lowered Suspension", "Street Suspension", "Sport Suspension", "Competition Suspension", "Race Suspension"};
-                    name = (i < 5) ? sNames[i] : ("Suspension Level " + std::to_string(i + 1));
-                } else {
-                    const char* raw = Nat::GET_MOD_TEXT_LABEL(veh, modType, i);
-                    name = SafeLabel(raw, "Option #" + std::to_string(i + 1));
-                }
-
-                MenuItem it;
-                it.label = name;
-                it.price = EstimateModPrice(modType, i);
-                it.equipped = (cur == i);
-                it.rightText = it.equipped ? "[EQUIPPED]" : FormatMoney(it.price);
-                it.action = ACT_APPLY_MOD;
-                it.param1 = modType;
-                it.param2 = i;
-                items.push_back(it);
-            }
-            break;
-        }
-
-        case MENU_LIVERY: {
-            currentSubtitle = "LIVERIES";
-            bool isModLivery = (currentParam1 == 1);
-            if (isModLivery) {
-                int count = Nat::GET_NUM_VEHICLE_MODS(veh, MOD_LIVERY);
-                int cur = Nat::GET_VEHICLE_MOD(veh, MOD_LIVERY);
-                MenuItem none; none.label = "None"; none.price = 0; none.equipped = (cur == -1); none.rightText = none.equipped ? "[EQUIPPED]" : "FREE"; none.action = ACT_SET_LIVERY; none.param1 = 1; none.param2 = -1;
-                items.push_back(none);
-
-                for (int i = 0; i < count; ++i) {
-                    const char* raw = Nat::GET_MOD_TEXT_LABEL(veh, MOD_LIVERY, i);
-                    MenuItem it;
-                    it.label = SafeLabel(raw, "Livery #" + std::to_string(i + 1));
-                    it.price = EstimateModPrice(MOD_LIVERY, i);
-                    it.equipped = (cur == i);
-                    it.rightText = it.equipped ? "[EQUIPPED]" : FormatMoney(it.price);
-                    it.action = ACT_SET_LIVERY;
-                    it.param1 = 1;
-                    it.param2 = i;
-                    items.push_back(it);
-                }
-            } else {
-                int count = Nat::GET_VEHICLE_LIVERY_COUNT(veh);
-                int cur = Nat::GET_VEHICLE_LIVERY(veh);
-                for (int i = 0; i < count; ++i) {
-                    MenuItem it; it.label = "Livery #" + std::to_string(i + 1); it.price = 3500; it.equipped = (cur == i); it.rightText = it.equipped ? "[EQUIPPED]" : FormatMoney(it.price); it.action = ACT_SET_LIVERY; it.param1 = 0; it.param2 = i;
-                    items.push_back(it);
-                }
-            }
-            break;
-        }
-
-        case MENU_PLATES: {
-            currentSubtitle = "LICENSE PLATES";
-            int cur = Nat::GET_VEHICLE_NUMBER_PLATE_TEXT_INDEX(veh);
-            for (int i = 0; i < 6; ++i) {
-                MenuItem it; it.label = PLATE_NAMES[i]; it.price = 600; it.equipped = (cur == i); it.rightText = it.equipped ? "[EQUIPPED]" : FormatMoney(it.price); it.action = ACT_SET_PLATE; it.param1 = i;
-                items.push_back(it);
-            }
-            break;
-        }
-
-        case MENU_WINDOWS: {
-            currentSubtitle = "WINDOW TINT";
-            int cur = Nat::GET_VEHICLE_WINDOW_TINT(veh);
-            for (int i = 0; i < 7; ++i) {
-                MenuItem it; it.label = TINT_NAMES[i]; it.price = (i == 0 || i == 4) ? 0 : (1500 + i * 500); it.equipped = (cur == TINT_IDS[i]); it.rightText = it.equipped ? "[EQUIPPED]" : FormatMoney(it.price); it.action = ACT_SET_TINT; it.param1 = TINT_IDS[i];
-                items.push_back(it);
-            }
-            break;
-        }
-
-        case MENU_DOORS: {
-            currentSubtitle = "VEHICLE DOORS";
-            const char* doorLabels[6] = {"Front Left Door", "Front Right Door", "Rear Left Door", "Rear Right Door", "Hood", "Trunk"};
-            for (int i = 0; i < 6; ++i) {
-                bool open = Nat::GET_VEHICLE_DOOR_ANGLE_RATIO(veh, i) > 0.1f;
-                MenuItem it; it.label = doorLabels[i]; it.rightText = open ? "OPEN" : "CLOSED"; it.action = ACT_TOGGLE_DOOR; it.param1 = i;
-                items.push_back(it);
-            }
-            break;
-        }
-        }
-
-        if (selected >= (int)items.size()) selected = (items.empty() ? 0 : (int)items.size() - 1);
-        if (selected < 0) selected = 0;
-        scroll = 0;
-    }
-
-    void PreviewSelected() {
-        if (items.empty() || selected < 0 || selected >= (int)items.size() || !Nat::DOES_ENTITY_EXIST(veh)) return;
-        const MenuItem& it = items[selected];
-
-        switch (it.action) {
-            case ACT_APPLY_MOD:
-                if (it.param2 < 0) Nat::REMOVE_VEHICLE_MOD(veh, it.param1);
-                else Nat::SET_VEHICLE_MOD(veh, it.param1, it.param2, Nat::GET_VEHICLE_MOD_VARIATION(veh, it.param1));
-                if (it.param1 == MOD_HORNS && it.param2 >= 0) {
-                    Nat::START_VEHICLE_HORN(veh, 1200, Nat::GET_HASH_KEY("HELDDOWN"), FALSE);
-                }
-                break;
-            case ACT_APPLY_WHEEL: {
-                BOOL custom = Nat::GET_VEHICLE_MOD_VARIATION(veh, it.param1);
-                Nat::SET_VEHICLE_WHEEL_TYPE(veh, it.param3);
-                if (it.param2 < 0) Nat::REMOVE_VEHICLE_MOD(veh, it.param1);
-                else Nat::SET_VEHICLE_MOD(veh, it.param1, it.param2, custom);
-                break;
-            }
-            case ACT_SET_COLOR: {
-                int p = saved.origPrimary, s = saved.origSecondary;
-                int pe = saved.origPearl, wh = saved.origWheelCol;
-                if (it.param1 == 0) Nat::SET_VEHICLE_COLOURS(veh, it.param2, s);
-                else if (it.param1 == 1) Nat::SET_VEHICLE_COLOURS(veh, p, it.param2);
-                else if (it.param1 == 2) Nat::SET_VEHICLE_EXTRA_COLOURS(veh, it.param2, wh);
-                else if (it.param1 == 3) Nat::SET_VEHICLE_EXTRA_COLOURS(veh, pe, it.param2);
-                else if (it.param1 == 4) Nat::SET_VEHICLE_EXTRA_COLOUR_5(veh, it.param2);
-                else if (it.param1 == 5) Nat::SET_VEHICLE_EXTRA_COLOUR_6(veh, it.param2);
-                break;
-            }
-            case ACT_SET_PLATE:
-                Nat::SET_VEHICLE_NUMBER_PLATE_TEXT_INDEX(veh, it.param1);
-                break;
-            case ACT_SET_TINT:
-                Nat::SET_VEHICLE_WINDOW_TINT(veh, it.param1);
-                break;
-            case ACT_SET_LIVERY:
-                if (it.param1 == 1) {
-                    if (it.param2 < 0) Nat::REMOVE_VEHICLE_MOD(veh, MOD_LIVERY);
-                    else Nat::SET_VEHICLE_MOD(veh, MOD_LIVERY, it.param2, FALSE);
-                } else {
-                    Nat::SET_VEHICLE_LIVERY(veh, it.param2);
-                }
-                break;
-            case ACT_SET_XENON_COLOR:
-                Nat::TOGGLE_VEHICLE_MOD(veh, MOD_XENON, TRUE);
-                Nat::SET_VEHICLE_LIGHTS(veh, 2);
-                Nat::SET_VEHICLE_XENON_LIGHTS_COLOR(veh, it.param1);
-                break;
-            case ACT_SET_NEON_COLOR:
-                Nat::SET_VEHICLE_NEON_LIGHTS_COLOUR(veh, NEON_AND_SMOKE_COLORS[it.param1].r, NEON_AND_SMOKE_COLORS[it.param1].g, NEON_AND_SMOKE_COLORS[it.param1].b);
-                break;
-            case ACT_SET_TIRE_SMOKE:
-                Nat::TOGGLE_VEHICLE_MOD(veh, MOD_TIRESMOKE, TRUE);
-                Nat::SET_VEHICLE_TYRE_SMOKE_COLOR(veh, NEON_AND_SMOKE_COLORS[it.param1].r, NEON_AND_SMOKE_COLORS[it.param1].g, NEON_AND_SMOKE_COLORS[it.param1].b);
-                break;
-            default:
-                break;
-        }
-    }
-
-    void PushMenu(MenuId nextId, const std::string& subTitle, int p1, int p2, CamPreset cam) {
-        StackFrame f;
-        f.id = currentMenu;
-        f.subtitle = currentSubtitle;
-        f.param1 = currentParam1;
-        f.param2 = currentParam2;
-        f.selectedIdx = selected;
-        f.scrollOffset = scroll;
-        stack.push_back(f);
-
-        currentMenu = nextId;
-        currentSubtitle = subTitle;
-        currentParam1 = p1;
-        currentParam2 = p2;
-        selected = 0;
-        scroll = 0;
-
-        CaptureState();
-        ApplyDoorsForCategory(cam);
-        camera.SetPreset(cam, veh);
-        BuildMenu();
-        PreviewSelected();
-    }
-
-    void PopMenu() {
-        RevertPreview();
-        saved.active = false;
-        if (stack.empty()) {
-            Close(true);
-            return;
-        }
-        StackFrame prev = stack.back();
-        stack.pop_back();
-        currentMenu = prev.id;
-        currentSubtitle = prev.subtitle;
-        currentParam1 = prev.param1;
-        currentParam2 = prev.param2;
-        selected = prev.selectedIdx;
-        scroll = prev.scrollOffset;
-
-        Nat::SET_VEHICLE_DOORS_SHUT(veh, FALSE);
-        camera.SetPreset(CAM_DEFAULT, veh);
-        BuildMenu();
-    }
-
-    void PerformUpgrade(int upgradeIdx) {
-        if (upgradeIdx < 0 || upgradeIdx >= (int)(sizeof(BENNYS_UPGRADES) / sizeof(BENNYS_UPGRADES[0]))) return;
-        const UpgradeEntry& up = BENNYS_UPGRADES[upgradeIdx];
-        Hash targetHash = Nat::GET_HASH_KEY(up.targetModel);
-        if (!Nat::IS_MODEL_IN_CDIMAGE(targetHash) || !Nat::IS_MODEL_VALID(targetHash)) {
-            ShowNotification("~r~Vehicle model not available in this game version.");
-            return;
-        }
-        if (!TryChargeMoney(up.price)) return;
-
-        Nat::REQUEST_MODEL(targetHash);
-        int deadline = Nat::GET_GAME_TIMER() + 4000;
-        while (!Nat::HAS_MODEL_LOADED(targetHash) && Nat::GET_GAME_TIMER() < deadline) {
-            WAIT(0);
-        }
-        if (!Nat::HAS_MODEL_LOADED(targetHash)) {
-            ShowNotification("~r~Failed to load upgraded vehicle model.");
-            return;
-        }
-
-        int pri = 0, sec = 0, pearl = 0, wheelCol = 0;
-        Nat::GET_VEHICLE_COLOURS(veh, &pri, &sec);
-        Nat::GET_VEHICLE_EXTRA_COLOURS(veh, &pearl, &wheelCol);
-        int plateIdx = Nat::GET_VEHICLE_NUMBER_PLATE_TEXT_INDEX(veh);
-        const char* plateTxtPtr = Nat::GET_VEHICLE_NUMBER_PLATE_TEXT(veh);
-        std::string plateTxt = plateTxtPtr ? plateTxtPtr : "BENNYS";
-
-        Vehicle oldVeh = veh;
-        Ped ped = Nat::PLAYER_PED_ID();
-
-        Vehicle newVeh = Nat::CREATE_VEHICLE(targetHash, SHOP_X, SHOP_Y, SHOP_Z, SHOP_HEADING, FALSE, FALSE);
-        Nat::SET_MODEL_AS_NO_LONGER_NEEDED(targetHash);
-        if (!Nat::DOES_ENTITY_EXIST(newVeh)) return;
-
-        Nat::SET_ENTITY_AS_MISSION_ENTITY(newVeh, TRUE, TRUE);
-        Nat::SET_VEHICLE_MOD_KIT(newVeh, 0);
-        Nat::SET_VEHICLE_COLOURS(newVeh, pri, sec);
-        Nat::SET_VEHICLE_EXTRA_COLOURS(newVeh, pearl, wheelCol);
-        Nat::SET_VEHICLE_NUMBER_PLATE_TEXT_INDEX(newVeh, plateIdx);
-        Nat::SET_VEHICLE_NUMBER_PLATE_TEXT(newVeh, plateTxt.c_str());
-        Nat::SET_VEHICLE_ON_GROUND_PROPERLY(newVeh);
-        Nat::SET_VEHICLE_ENGINE_ON(newVeh, TRUE, TRUE, FALSE);
-        Nat::FREEZE_ENTITY_POSITION(newVeh, TRUE);
-
-        Nat::SET_PED_INTO_VEHICLE(ped, newVeh, -1);
-        if (Nat::DOES_ENTITY_EXIST(oldVeh)) {
-            Nat::SET_ENTITY_AS_MISSION_ENTITY(oldVeh, TRUE, TRUE);
-            Nat::DELETE_VEHICLE(&oldVeh);
-        }
-
-        veh = newVeh;
-        Nat::PLAY_SOUND_FRONTEND(-1, "PURCHASE", "HUD_LIQUOR_STORE_SOUNDSET", TRUE);
-        ShowNotification("~g~Upgraded to " + std::string(up.displayName) + "!");
-
-        stack.clear();
-        currentMenu = MENU_ROOT;
-        selected = 0;
-        scroll = 0;
-        saved.active = false;
-        camera.SetPreset(CAM_DEFAULT, veh);
-        BuildMenu();
-    }
-
-    void ConfirmSelected() {
-        if (items.empty() || selected < 0 || selected >= (int)items.size() || !Nat::DOES_ENTITY_EXIST(veh)) return;
-        const MenuItem it = items[selected];
-
-        switch (it.action) {
-            case ACT_OPEN_SUBMENU:
-                Nat::PLAY_SOUND_FRONTEND(-1, "SELECT", "HUD_FRONTEND_DEFAULT_SOUNDSET", TRUE);
-                PushMenu((MenuId)it.param1, it.label, it.param2, 0, it.camPreset);
-                break;
-
-            case ACT_OPEN_MOD_LIST:
-                Nat::PLAY_SOUND_FRONTEND(-1, "SELECT", "HUD_FRONTEND_DEFAULT_SOUNDSET", TRUE);
-                PushMenu(MENU_MOD_LIST, it.label, it.param1, 0, it.camPreset);
-                break;
-
-            case ACT_OPEN_COLOR_LIST:
-                Nat::PLAY_SOUND_FRONTEND(-1, "SELECT", "HUD_FRONTEND_DEFAULT_SOUNDSET", TRUE);
-                PushMenu(MENU_COLOR_LIST, it.label, it.param1, it.param2, it.camPreset);
-                break;
-
-            case ACT_OPEN_WHEEL_TYPE:
-                Nat::PLAY_SOUND_FRONTEND(-1, "SELECT", "HUD_FRONTEND_DEFAULT_SOUNDSET", TRUE);
-                PushMenu(MENU_WHEEL_TYPE, it.label, it.param1, it.param2, CAM_WHEELS);
-                break;
-
-            case ACT_REPAIR:
-                if (TryChargeMoney(it.price)) {
-                    Nat::SET_VEHICLE_FIXED(veh);
-                    Nat::SET_VEHICLE_DEFORMATION_FIXED(veh);
-                    Nat::SET_VEHICLE_DIRT_LEVEL(veh, 0.0f);
-                    Nat::PLAY_SOUND_FRONTEND(-1, "PURCHASE", "HUD_LIQUOR_STORE_SOUNDSET", TRUE);
-                    BuildMenu();
-                }
-                break;
-
-            case ACT_UPGRADE_VEH:
-                PerformUpgrade(it.param1);
-                break;
-
-            case ACT_APPLY_MOD:
-            case ACT_APPLY_WHEEL:
-            case ACT_SET_COLOR:
-            case ACT_SET_PLATE:
-            case ACT_SET_TINT:
-            case ACT_SET_LIVERY:
-            case ACT_SET_XENON_COLOR:
-            case ACT_SET_NEON_COLOR:
-            case ACT_SET_TIRE_SMOKE:
-                if (it.equipped) {
-                    Nat::PLAY_SOUND_FRONTEND(-1, "SELECT", "HUD_FRONTEND_DEFAULT_SOUNDSET", TRUE);
-                    return;
-                }
-                if (TryChargeMoney(it.price)) {
-                    PreviewSelected();
-                    if (it.action == ACT_SET_COLOR) {
-                        Nat::CLEAR_PLAYER_WANTED_LEVEL(Nat::PLAYER_ID());
-                    }
-                    CaptureState();
-                    Nat::PLAY_SOUND_FRONTEND(-1, "PURCHASE", "HUD_LIQUOR_STORE_SOUNDSET", TRUE);
-                    int prevSel = selected;
-                    int prevScroll = scroll;
-                    BuildMenu();
-                    selected = prevSel;
-                    scroll = prevScroll;
-                }
-                break;
-
-            case ACT_TOGGLE_TURBO: {
-                bool on = Nat::IS_TOGGLE_MOD_ON(veh, MOD_TURBO) != FALSE;
-                if (!on && !TryChargeMoney(it.price)) return;
-                Nat::TOGGLE_VEHICLE_MOD(veh, MOD_TURBO, !on);
-                Nat::PLAY_SOUND_FRONTEND(-1, "PURCHASE", "HUD_LIQUOR_STORE_SOUNDSET", TRUE);
-                int prevSel = selected;
-                BuildMenu();
-                selected = prevSel;
-                break;
-            }
-
-            case ACT_TOGGLE_XENON: {
-                bool on = Nat::IS_TOGGLE_MOD_ON(veh, MOD_XENON) != FALSE;
-                if (!on && !TryChargeMoney(it.price)) return;
-                Nat::TOGGLE_VEHICLE_MOD(veh, MOD_XENON, !on);
-                Nat::SET_VEHICLE_LIGHTS(veh, 2);
-                Nat::PLAY_SOUND_FRONTEND(-1, "PURCHASE", "HUD_LIQUOR_STORE_SOUNDSET", TRUE);
-                int prevSel = selected;
-                BuildMenu();
-                selected = prevSel;
-                break;
-            }
-
-            case ACT_SET_NEON_ALL: {
-                bool enable = (it.param1 == 1);
-                if (enable && !TryChargeMoney(it.price)) return;
-                for (int i = 0; i < 4; ++i) Nat::SET_VEHICLE_NEON_LIGHT_ENABLED(veh, i, enable ? TRUE : FALSE);
-                Nat::PLAY_SOUND_FRONTEND(-1, "PURCHASE", "HUD_LIQUOR_STORE_SOUNDSET", TRUE);
-                int prevSel = selected;
-                BuildMenu();
-                selected = prevSel;
-                break;
-            }
-
-            case ACT_TOGGLE_NEON_SIDE: {
-                bool on = Nat::IS_VEHICLE_NEON_LIGHT_ENABLED(veh, it.param1) != FALSE;
-                if (!on && !TryChargeMoney(it.price)) return;
-                Nat::SET_VEHICLE_NEON_LIGHT_ENABLED(veh, it.param1, on ? FALSE : TRUE);
-                Nat::PLAY_SOUND_FRONTEND(-1, "PURCHASE", "HUD_LIQUOR_STORE_SOUNDSET", TRUE);
-                int prevSel = selected;
-                BuildMenu();
-                selected = prevSel;
-                break;
-            }
-
-            case ACT_TOGGLE_CUSTOM_TIRES: {
-                bool custom = Nat::GET_VEHICLE_MOD_VARIATION(veh, MOD_FRONTWHEELS) != FALSE;
-                if (!custom && !TryChargeMoney(it.price)) return;
-                int curFront = Nat::GET_VEHICLE_MOD(veh, MOD_FRONTWHEELS);
-                Nat::SET_VEHICLE_MOD(veh, MOD_FRONTWHEELS, curFront, custom ? FALSE : TRUE);
-                if (Nat::IS_THIS_MODEL_A_BIKE(Nat::GET_ENTITY_MODEL(veh))) {
-                    int curBack = Nat::GET_VEHICLE_MOD(veh, MOD_BACKWHEELS);
-                    Nat::SET_VEHICLE_MOD(veh, MOD_BACKWHEELS, curBack, custom ? FALSE : TRUE);
-                }
-                Nat::PLAY_SOUND_FRONTEND(-1, "PURCHASE", "HUD_LIQUOR_STORE_SOUNDSET", TRUE);
-                int prevSel = selected;
-                BuildMenu();
-                selected = prevSel;
-                break;
-            }
-
-            case ACT_TOGGLE_BULLETPROOF: {
-                bool bp = Nat::GET_VEHICLE_TYRES_CAN_BURST(veh) == FALSE;
-                if (!bp && !TryChargeMoney(it.price)) return;
-                Nat::SET_VEHICLE_TYRES_CAN_BURST(veh, bp ? TRUE : FALSE);
-                Nat::PLAY_SOUND_FRONTEND(-1, "PURCHASE", "HUD_LIQUOR_STORE_SOUNDSET", TRUE);
-                int prevSel = selected;
-                BuildMenu();
-                selected = prevSel;
-                break;
-            }
-
-            case ACT_TOGGLE_DOOR: {
-                bool open = Nat::GET_VEHICLE_DOOR_ANGLE_RATIO(veh, it.param1) > 0.1f;
-                if (open) Nat::SET_VEHICLE_DOOR_SHUT(veh, it.param1, FALSE);
-                else Nat::SET_VEHICLE_DOOR_OPEN(veh, it.param1, FALSE, FALSE);
-                Nat::PLAY_SOUND_FRONTEND(-1, "SELECT", "HUD_FRONTEND_DEFAULT_SOUNDSET", TRUE);
-                int prevSel = selected;
-                BuildMenu();
-                selected = prevSel;
-                break;
-            }
-
-            default:
-                break;
-        }
-    }
-
-    void Open(Vehicle v) {
-        if (!Nat::DOES_ENTITY_EXIST(v)) return;
-        veh = v;
-        isOpen = true;
-        stack.clear();
-        currentMenu = MENU_ROOT;
-        selected = 0;
-        scroll = 0;
-        saved.active = false;
-
-        Nat::SET_VEHICLE_MOD_KIT(veh, 0);
-        Nat::SET_VEHICLE_FORWARD_SPEED(veh, 0.0f);
-        Nat::SET_ENTITY_COORDS(veh, SHOP_X, SHOP_Y, SHOP_Z, FALSE, FALSE, FALSE, FALSE);
-        Nat::SET_ENTITY_HEADING(veh, SHOP_HEADING);
-        Nat::SET_VEHICLE_ON_GROUND_PROPERLY(veh);
-        Nat::SET_VEHICLE_ENGINE_ON(veh, TRUE, TRUE, FALSE);
-        Nat::FREEZE_ENTITY_POSITION(veh, TRUE);
-
-        camera.Start(veh);
-        BuildMenu();
-        Nat::PLAY_SOUND_FRONTEND(-1, "SELECT", "HUD_FRONTEND_DEFAULT_SOUNDSET", TRUE);
-    }
-
-    void Close(bool moveOutside) {
-        if (!isOpen) return;
-        RevertPreview();
-        saved.active = false;
-        isOpen = false;
-        stack.clear();
-        items.clear();
-
-        camera.Stop();
-
-        if (Nat::DOES_ENTITY_EXIST(veh)) {
-            Nat::SET_VEHICLE_DOORS_SHUT(veh, FALSE);
-            Nat::SET_VEHICLE_LIGHTS(veh, 0);
-            Nat::FREEZE_ENTITY_POSITION(veh, FALSE);
-            if (moveOutside) {
-                Nat::SET_ENTITY_COORDS(veh, EXIT_X, EXIT_Y, EXIT_Z, FALSE, FALSE, FALSE, FALSE);
-                Nat::SET_ENTITY_HEADING(veh, EXIT_HEADING);
-                Nat::SET_VEHICLE_ON_GROUND_PROPERLY(veh);
-                Nat::SET_VEHICLE_FORWARD_SPEED(veh, 4.0f);
-            }
-        }
-        veh = 0;
-        exitCooldownUntil = Nat::GET_GAME_TIMER() + 3500;
-    }
-
-    void DrawTextLine(const char* text, float x, float y, float scale, int font, int r, int g, int b, int a, bool center, bool rightJustify, float wrapEnd = 0.99f) {
-        Nat::SET_TEXT_FONT(font);
-        Nat::SET_TEXT_SCALE(scale, scale);
-        Nat::SET_TEXT_COLOUR(r, g, b, a);
-        Nat::SET_TEXT_CENTRE(center ? TRUE : FALSE);
-        Nat::SET_TEXT_RIGHT_JUSTIFY(rightJustify ? TRUE : FALSE);
-        if (rightJustify) Nat::SET_TEXT_WRAP(0.0f, wrapEnd);
-        Nat::BEGIN_TEXT_COMMAND_DISPLAY_TEXT("STRING");
-        Nat::ADD_TEXT_COMPONENT_SUBSTRING_PLAYER_NAME(text);
-        Nat::END_TEXT_COMMAND_DISPLAY_TEXT(x, y);
-    }
-
-    void Render() {
-        if (!isOpen) return;
-
-        const float menuX = 0.14f;
-        const float menuW = 0.24f;
-        const float leftX = menuX - menuW * 0.5f + 0.007f;
-        const float rightX = menuX + menuW * 0.5f - 0.007f;
-        const float bannerY = 0.095f;
-        const float bannerH = 0.085f;
-        const float subY = bannerY + bannerH * 0.5f + 0.017f;
-        const float subH = 0.034f;
-        const float rowH = 0.034f;
-        const int maxVisible = 10;
-
-        Nat::DRAW_RECT(menuX, bannerY, menuW, bannerH, 138, 22, 22, 235);
-        Nat::DRAW_RECT(menuX, bannerY + bannerH * 0.5f - 0.002f, menuW, 0.004f, 218, 165, 32, 255);
-        DrawTextLine("BENNY'S", menuX, bannerY - 0.036f, 0.72f, 1, 255, 220, 110, 255, true, false);
-        DrawTextLine("ORIGINAL MOTOR WORKS", menuX, bannerY + 0.006f, 0.30f, 0, 255, 255, 255, 230, true, false);
-
-        Nat::DRAW_RECT(menuX, subY, menuW, subH, 12, 12, 12, 235);
-        DrawTextLine(currentSubtitle.c_str(), leftX, subY - 0.012f, 0.32f, 0, 235, 195, 70, 255, false, false);
-
-        char counterBuf[32];
-        int total = (int)items.size();
-        std::snprintf(counterBuf, sizeof(counterBuf), "%d / %d", total > 0 ? (selected + 1) : 0, total);
-        DrawTextLine(counterBuf, rightX, subY - 0.012f, 0.30f, 0, 220, 220, 220, 255, false, true, rightX);
-
-        if (selected < scroll) scroll = selected;
-        if (selected >= scroll + maxVisible) scroll = selected - maxVisible + 1;
-        if (scroll < 0) scroll = 0;
-
-        int visibleCount = (std::min)(maxVisible, total - scroll);
-        float startY = subY + subH * 0.5f + rowH * 0.5f;
-
-        for (int i = 0; i < visibleCount; ++i) {
-            int idx = scroll + i;
-            const MenuItem& it = items[idx];
-            float ry = startY + i * rowH;
-            bool isSel = (idx == selected);
-
-            if (isSel) {
-                Nat::DRAW_RECT(menuX, ry, menuW, rowH, 240, 240, 240, 245);
-                DrawTextLine(it.label.c_str(), leftX, ry - 0.013f, 0.33f, 0, 15, 15, 15, 255, false, false);
-                if (!it.rightText.empty()) {
-                    DrawTextLine(it.rightText.c_str(), rightX, ry - 0.013f, 0.31f, 0, 15, 15, 15, 255, false, true, rightX);
-                }
-            } else {
-                Nat::DRAW_RECT(menuX, ry, menuW, rowH, 18, 18, 18, 200);
-                DrawTextLine(it.label.c_str(), leftX, ry - 0.013f, 0.33f, 0, 240, 240, 240, 255, false, false);
-                if (!it.rightText.empty()) {
-                    int rr = it.equipped ? 110 : 210;
-                    int rg = it.equipped ? 235 : 210;
-                    int rb = it.equipped ? 120 : 210;
-                    DrawTextLine(it.rightText.c_str(), rightX, ry - 0.013f, 0.31f, 0, rr, rg, rb, 255, false, true, rightX);
-                }
-            }
-        }
-
-        float footY = startY + visibleCount * rowH;
-        Nat::DRAW_RECT(menuX, footY, menuW, 0.028f, 12, 12, 12, 230);
-        DrawTextLine("Up/Down: Browse | Enter/A: Select | Back/B: Return | Q/E: Camera", leftX, footY - 0.010f, 0.24f, 0, 190, 190, 190, 255, false, false);
-    }
-
-    void Tick() {
-        if (!isOpen) return;
-
-        Ped ped = Nat::PLAYER_PED_ID();
-        if (!Nat::DOES_ENTITY_EXIST(veh) || Nat::IS_ENTITY_DEAD(veh) || Nat::IS_ENTITY_DEAD(ped) || !Nat::IS_PED_IN_ANY_VEHICLE(ped, FALSE)) {
-            Close(false);
-            return;
-        }
-
-        Nat::HIDE_HUD_AND_RADAR_THIS_FRAME();
-        Nat::DISABLE_ALL_CONTROL_ACTIONS(0);
-
-        float camDelta = 0.0f;
-        if (Nat::IS_DISABLED_CONTROL_PRESSED(0, 44)) camDelta -= 1.8f;
-        if (Nat::IS_DISABLED_CONTROL_PRESSED(0, 38)) camDelta += 1.8f;
-        float stickX = Nat::GET_DISABLED_CONTROL_NORMAL(0, 220);
-        if (std::fabs(stickX) > 0.15f) camDelta += stickX * 2.2f;
-        camera.Update(veh, camDelta);
-
-        int now = Nat::GET_GAME_TIMER();
-        bool up = Nat::IS_DISABLED_CONTROL_JUST_PRESSED(0, 172) != FALSE;
-        bool down = Nat::IS_DISABLED_CONTROL_JUST_PRESSED(0, 173) != FALSE;
-        bool accept = Nat::IS_DISABLED_CONTROL_JUST_PRESSED(0, 176) != FALSE;
-        bool back = Nat::IS_DISABLED_CONTROL_JUST_PRESSED(0, 177) != FALSE;
-
-        if (!up && Nat::IS_DISABLED_CONTROL_PRESSED(0, 172) && now > holdTimer) {
-            up = true;
-            holdTimer = now + 110;
-        } else if (!down && Nat::IS_DISABLED_CONTROL_PRESSED(0, 173) && now > holdTimer) {
-            down = true;
-            holdTimer = now + 110;
-        } else if (up || down) {
-            holdTimer = now + 260;
-        }
-
-        int total = (int)items.size();
-        if (up && total > 0) {
-            selected = (selected - 1 + total) % total;
-            Nat::PLAY_SOUND_FRONTEND(-1, "NAV_UP_DOWN", "HUD_FRONTEND_DEFAULT_SOUNDSET", TRUE);
-            PreviewSelected();
-        } else if (down && total > 0) {
-            selected = (selected + 1) % total;
-            Nat::PLAY_SOUND_FRONTEND(-1, "NAV_UP_DOWN", "HUD_FRONTEND_DEFAULT_SOUNDSET", TRUE);
-            PreviewSelected();
-        } else if (accept) {
-            ConfirmSelected();
-        } else if (back) {
-            Nat::PLAY_SOUND_FRONTEND(-1, "BACK", "HUD_FRONTEND_DEFAULT_SOUNDSET", TRUE);
-            PopMenu();
-        }
-
-        Render();
-    }
-};
-
-} // namespace Bennys
+    // footer: cash on the left, position on the right, hint underneath
+    float fy = headerY + (headerH * 0.5f) + (rowH * 0.5f) + ((end - start) * rowH);
+    N::DrawRect(menuX, fy, menuW, rowH, 25, 25, 25, 230);
+    int cash = GetCash();
+    if (Cfg::kUsePrices && cash >= 0) DrawMenuText(Money(cash), menuX - 0.112f, fy - 0.012f, 0.28f, 114, 204, 114);
+    if (total > 0) DrawMenuText(std::to_string(selected + 1) + " / " + std::to_string(total), menuX + 0.112f, fy - 0.012f, 0.26f, 200, 200, 200, true);
+    DrawMenuText("UP/DOWN select  LEFT/RIGHT adjust  ENTER buy  BACK return", menuX - 0.112f, fy + rowH * 0.6f, 0.22f, 200, 200, 200);
+}
 
 // ============================================================================
-// 7. SCRIPTHOOKV ENTRY POINT
+// MENU LOGIC
+// ============================================================================
+struct Input { bool up = false, down = false, left = false, right = false, enter = false, back = false; };
+
+static Input ReadInput() {
+    Input in;
+    in.up    = N::IsDisabledControlJustPressed(0, 172) != 0;
+    in.down  = N::IsDisabledControlJustPressed(0, 173) != 0;
+    in.left  = N::IsDisabledControlJustPressed(0, 174) != 0;
+    in.right = N::IsDisabledControlJustPressed(0, 175) != 0;
+    in.enter = N::IsDisabledControlJustPressed(0, 176) || N::IsDisabledControlJustPressed(0, 201);
+    in.back  = N::IsDisabledControlJustPressed(0, 177) || N::IsDisabledControlJustPressed(0, 202);
+    return in;
+}
+
+// returns true when the selection moved
+static bool Nav(const Input& in, int count, int& idx) {
+    if (count <= 0) { idx = 0; return false; }
+    if (idx >= count) idx = 0;
+    if (in.up)   { idx = (idx - 1 + count) % count; Sfx("NAV_UP_DOWN"); return true; }
+    if (in.down) { idx = (idx + 1) % count;         Sfx("NAV_UP_DOWN"); return true; }
+    return false;
+}
+
+static void GoBackToMain() {
+    RevertPreview();
+    g_screen = SC_MAIN;
+    g_subIdx = 0;
+    Sfx("BACK");
+}
+
+static void ClearWantedAfterPaint() {
+    if (!Cfg::kClearWantedOnRepaint) return;
+    Player p = N::PlayerId();
+    if (N::GetPlayerWantedLevel(p) > 0) {
+        N::SetPlayerWantedLevel(p, 0, FALSE);
+        N::SetPlayerWantedLevelNow(p, FALSE);
+        Notify("Fresh paint - the cops lost you.");
+    }
+}
+
+static void OpenSlot(const ModCategory& c, bool fromGroup) {
+    g_activeSlot = c.slot;
+    g_activeName = c.name;
+    g_modFromGroup = fromGroup;
+    BuildModNames();
+    int base = SlotBase(c.slot);
+    g_subIdx = SlotHasStock(c.slot) ? base + 1 : (base < 0 ? 0 : base);
+    g_screen = SC_MODS;
+}
+
+static void OpenGroup(const ModCategory& c) {
+    const std::vector<ModCategory>* kids = GroupChildren(c.slot);
+    if (!kids) return;
+    g_groupChildren = kids;
+    g_groupName = c.name;
+    g_groupMap.clear();
+    g_groupCounts.clear();
+    for (size_t i = 0; i < kids->size(); ++i) {
+        int n = SlotCount(g_shopVeh, (*kids)[i].slot);
+        if (n > 0 || Cfg::kShowUnavailable) { g_groupMap.push_back((int)i); g_groupCounts.push_back(n); }
+    }
+    // liveries: when the car only has one livery system, skip the extra level
+    if (c.slot == GRP_LIVERY && g_groupMap.size() == 1 && g_groupCounts[0] > 0) {
+        OpenSlot((*kids)[g_groupMap[0]], false);
+        g_activeName = c.name;
+        return;
+    }
+    g_screen = SC_GROUP;
+    g_subIdx = 0;
+}
+
+static void ScreenMain(const Input& in) {
+    std::vector<std::string> items, badges;
+    for (size_t i = 0; i < g_visibleCategories.size(); ++i) {
+        const ModCategory& c = g_visibleCategories[i];
+        bool avail = (i < g_visibleAvail.size()) ? (g_visibleAvail[i] != 0) : true;
+        items.push_back(c.name);
+        if (!avail)              badges.push_back("N/A");
+        else if (c.slot == -100) badges.push_back(Cfg::kUsePrices ? Money(Cfg::kConvertCost) : "UPGRADE");
+        else if (c.slot == -101) badges.push_back(PriceLabel(Cfg::kRepairCost));
+        else                     badges.push_back("");
+    }
+    if (items.empty()) { if (in.back) ExitBennysWorkshop(); return; }
+
+    Nav(in, (int)items.size(), g_mainIdx);
+    SetPreviewCamera(g_visibleCategories[g_mainIdx].camMode);
+
+    if (in.enter) {
+        ModCategory cat = g_visibleCategories[g_mainIdx];      // copy: Rebuild below may reallocate the list
+        bool avail = (g_mainIdx < (int)g_visibleAvail.size()) ? (g_visibleAvail[g_mainIdx] != 0) : true;
+        int slot = cat.slot;
+        g_subIdx = 0;
+        if (!avail) {
+            Sfx("ERROR");
+        } else {
+            Sfx("SELECT");
+            if (slot == -100)      ConvertToBennysCustom();
+            else if (slot == -101) {
+                if (TryCharge(Cfg::kRepairCost)) {
+                    N::SetVehicleFixed(g_shopVeh);
+                    N::SetVehicleDirtLevel(g_shopVeh, 0.0f);
+                    g_base = Capture(g_shopVeh);   // SET_VEHICLE_FIXED can reset some state
+                }
+            }
+            else if (slot == -102) g_screen = SC_LIGHTS;
+            else if (slot == -103) { g_screen = SC_PLATES; g_subIdx = g_base.plate; }
+            else if (slot == -104) g_screen = SC_COLOURS;
+            else if (slot == -105) g_screen = SC_WHEELS;
+            else if (slot == -106) { g_screen = SC_TINT; g_subIdx = g_base.tint; }
+            else if (slot == -107) {
+                g_doorsOpen = !g_doorsOpen;
+                if (g_doorsOpen) { for (int d = 0; d < 6; ++d) N::SetVehicleDoorOpen(g_shopVeh, d, FALSE, FALSE); }
+                else N::SetVehicleDoorsShut(g_shopVeh, FALSE);
+            }
+            else if (slot == -199) { ExitBennysWorkshop(); return; }
+            else if (IsGroupSlot(slot)) OpenGroup(cat);
+            else if (slot == 18) {
+                bool want = !g_base.turbo;
+                if (!want || TryCharge(ModPrice(18, 0))) {
+                    N::ToggleVehicleMod(g_shopVeh, 18, want);
+                    g_base.turbo = want;
+                }
+            }
+            else OpenSlot(cat, false);
+        }
+        if (g_screen != SC_MAIN || !g_inShop) return;
+    }
+    if (in.back) { ExitBennysWorkshop(); return; }
+    if (g_inShop) DrawMenuUI("CATEGORIES", items, badges, g_mainIdx);
+}
+
+static void ScreenGroup(const Input& in) {
+    if (!g_groupChildren || g_groupMap.empty()) { g_screen = SC_MAIN; g_subIdx = 0; return; }
+
+    std::vector<std::string> items, badges;
+    for (size_t i = 0; i < g_groupMap.size(); ++i) {
+        const ModCategory& k = (*g_groupChildren)[g_groupMap[i]];
+        items.push_back(k.name);
+        badges.push_back(g_groupCounts[i] > 0 ? std::to_string(g_groupCounts[i]) : std::string("N/A"));
+    }
+
+    Nav(in, (int)items.size(), g_subIdx);
+    SetPreviewCamera((*g_groupChildren)[g_groupMap[g_subIdx]].camMode);
+
+    if (in.enter) {
+        if (g_groupCounts[g_subIdx] <= 0) {
+            Sfx("ERROR");
+        } else {
+            Sfx("SELECT");
+            g_groupSel = g_subIdx;
+            OpenSlot((*g_groupChildren)[g_groupMap[g_subIdx]], true);
+            return;
+        }
+    }
+    if (in.back) { g_screen = SC_MAIN; g_subIdx = 0; Sfx("BACK"); return; }
+    DrawMenuUI(g_groupName, items, badges, g_subIdx);
+}
+
+static void ScreenMods(const Input& in) {
+    bool hasStock = SlotHasStock(g_activeSlot);
+    int off = hasStock ? 1 : 0;
+    int baseIdx = SlotBase(g_activeSlot);
+
+    std::vector<std::string> items, badges;
+    if (hasStock) { items.push_back("Stock"); badges.push_back(baseIdx == -1 ? "[INSTALLED]" : ""); }
+    for (int i = 0; i < (int)g_modNames.size(); ++i) {
+        items.push_back(g_modNames[i]);
+        badges.push_back(baseIdx == i ? "[INSTALLED]" : PriceLabel(ModPrice(g_activeSlot, i)));
+    }
+
+    if (Nav(in, (int)items.size(), g_subIdx)) SlotApply(g_shopVeh, g_activeSlot, g_subIdx - off);
+
+    if (in.enter && !items.empty()) {
+        int idx = g_subIdx - off;
+        if (idx == baseIdx) {
+            Sfx("ERROR");
+        } else if (TryCharge(ModPrice(g_activeSlot, idx))) {
+            SetSlotBase(g_activeSlot, idx);
+        } else {
+            SlotApply(g_shopVeh, g_activeSlot, baseIdx);   // couldn't afford it - put the old part back
+            g_subIdx = (baseIdx + off < 0) ? 0 : baseIdx + off;
+        }
+    }
+    if (in.back) {
+        RevertPreview();
+        Sfx("BACK");
+        if (g_modFromGroup) { g_screen = SC_GROUP; g_subIdx = g_groupSel; }
+        else                { g_screen = SC_MAIN;  g_subIdx = 0; }
+        return;
+    }
+    DrawMenuUI(g_activeName, items, badges, g_subIdx);
+}
+
+static void ScreenColours(const Input& in) {
+    int p = 0, s = 0, pearl = 0, wheel = 0, ic = 0, dc = 0;
+    N::GetVehicleColours(g_shopVeh, &p, &s);
+    N::GetVehicleExtraColours(g_shopVeh, &pearl, &wheel);
+    N::GetVehicleExtraColour5(g_shopVeh, &ic);
+    N::GetVehicleExtraColour6(g_shopVeh, &dc);
+    if (ic < 0 || ic > 159) ic = 0;
+    if (dc < 0 || dc > 159) dc = 0;
+
+    std::vector<std::string> items = { "Primary Colour", "Secondary Colour", "Pearlescent", "Wheel Colour", "Interior Trim Colour", "Dashboard Colour" };
+    std::vector<std::string> badges = {
+        std::to_string(p), std::to_string(s), std::to_string(pearl), std::to_string(wheel),
+        std::to_string(ic), std::to_string(dc)
+    };
+
+    Nav(in, (int)items.size(), g_subIdx);
+    int delta = in.right ? 1 : (in.left ? -1 : 0);
+    if (delta != 0) {
+        Sfx("NAV_LEFT_RIGHT");
+        switch (g_subIdx) {
+        case 0: p = (p + delta + 224) % 224; N::SetVehicleColours(g_shopVeh, p, s); break;
+        case 1: s = (s + delta + 224) % 224; N::SetVehicleColours(g_shopVeh, p, s); break;
+        case 2: pearl = (pearl + delta + 160) % 160; N::SetVehicleExtraColours(g_shopVeh, pearl, wheel); break;
+        case 3: wheel = (wheel + delta + 160) % 160; N::SetVehicleExtraColours(g_shopVeh, pearl, wheel); break;
+        case 4: ic = (ic + delta + 160) % 160; N::SetVehicleInteriorColor(g_shopVeh, ic); break;
+        case 5: dc = (dc + delta + 160) % 160; N::SetVehicleDashboardColor(g_shopVeh, dc); break;
+        default: break;
+        }
+    }
+
+    if (in.enter) {
+        bool changed = false;
+        switch (g_subIdx) {
+        case 0: changed = (p != g_base.pCol); break;
+        case 1: changed = (s != g_base.sCol); break;
+        case 2: changed = (pearl != g_base.pearl); break;
+        case 3: changed = (wheel != g_base.wheelCol); break;
+        case 4: changed = (ic != g_base.intCol); break;
+        case 5: changed = (dc != g_base.dashCol); break;
+        default: break;
+        }
+        if (!changed) Sfx("ERROR");
+        else if (TryCharge(PRICE_PAINT)) {
+            switch (g_subIdx) {
+            case 0: g_base.pCol = p; break;
+            case 1: g_base.sCol = s; break;
+            case 2: g_base.pearl = pearl; break;
+            case 3: g_base.wheelCol = wheel; break;
+            case 4: g_base.intCol = ic; break;
+            case 5: g_base.dashCol = dc; break;
+            default: break;
+            }
+            if (g_subIdx <= 1) ClearWantedAfterPaint();
+        }
+    }
+    if (in.back) { GoBackToMain(); return; }
+    DrawMenuUI("RESPRAY  (LEFT/RIGHT, ENTER = BUY)", items, badges, g_subIdx);
+}
+
+static void ScreenWheels(const Input& in) {
+    int wt = N::GetVehicleWheelType(g_shopVeh);
+    if (wt < 0 || wt > 12) wt = 8;
+    int cur = N::GetVehicleMod(g_shopVeh, 23);
+    int maxW = N::GetNumVehicleMods(g_shopVeh, 23);
+    bool custom = N::GetVehicleModVariation(g_shopVeh, 23) != 0;
+    bool bullet = !N::GetVehicleTyresCanBurst(g_shopVeh);
+
+    std::vector<std::string> items = { "Wheel Category", "Wheel Style", "Custom / Whitewall Tyres", "Bulletproof Tyres" };
+    std::vector<std::string> badges = {
+        WHEEL_TYPES[wt], std::to_string(cur + 1) + "/" + std::to_string(maxW),
+        custom ? "ON" : (std::string("OFF  ") + PriceLabel(PRICE_TYRE_CUSTOM)),
+        bullet ? "ON" : (std::string("OFF  ") + PriceLabel(PRICE_BULLETPROOF))
+    };
+
+    Nav(in, (int)items.size(), g_subIdx);
+    int delta = in.right ? 1 : (in.left ? -1 : 0);
+    if (delta != 0) {
+        if (g_subIdx == 0) {
+            wt = (wt + delta + 13) % 13;
+            N::SetVehicleWheelType(g_shopVeh, wt);
+            if (N::GetNumVehicleMods(g_shopVeh, 23) > 0) N::SetVehicleMod(g_shopVeh, 23, 0, custom);
+            if (N::GetNumVehicleMods(g_shopVeh, 24) > 0) N::SetVehicleMod(g_shopVeh, 24, 0, custom);
+        } else if (g_subIdx == 1 && maxW > 0) {
+            int next = (cur + delta + maxW) % maxW;
+            N::SetVehicleMod(g_shopVeh, 23, next, custom);
+            if (N::GetNumVehicleMods(g_shopVeh, 24) > next) N::SetVehicleMod(g_shopVeh, 24, next, custom);
+        }
+        Sfx("NAV_LEFT_RIGHT");
+    }
+
+    if (in.enter) {
+        if (g_subIdx == 0 || g_subIdx == 1) {
+            bool changed = (wt != g_base.wheelType) || (cur != g_base.mods[23]);
+            if (!changed) Sfx("ERROR");
+            else if (TryCharge(PRICE_WHEEL)) {
+                g_base.wheelType = wt;
+                g_base.mods[23] = N::GetVehicleMod(g_shopVeh, 23);
+                g_base.mods[24] = N::GetVehicleMod(g_shopVeh, 24);
+            }
+        } else if (g_subIdx == 2) {
+            bool want = !custom;
+            if (!want || TryCharge(PRICE_TYRE_CUSTOM)) {
+                if (cur >= 0) N::SetVehicleMod(g_shopVeh, 23, cur, want);
+                int rear = N::GetVehicleMod(g_shopVeh, 24);
+                if (rear >= 0) N::SetVehicleMod(g_shopVeh, 24, rear, want);
+                g_base.customTyres = want;
+            }
+        } else if (g_subIdx == 3) {
+            bool want = !bullet;
+            if (!want || TryCharge(PRICE_BULLETPROOF)) {
+                N::SetVehicleTyresCanBurst(g_shopVeh, want ? FALSE : TRUE);
+                g_base.canBurst = !want;
+            }
+        }
+    }
+    if (in.back) { GoBackToMain(); return; }
+    DrawMenuUI("WHEELS & TYRES", items, badges, g_subIdx);
+}
+
+static int NormXenon(int xc) { return (xc >= 0 && xc <= 12) ? xc : -1; }
+
+static void ScreenLights(const Input& in) {
+    bool xenon = N::IsToggleModOn(g_shopVeh, 22) != 0;
+    bool neons = N::IsVehicleNeonLightEnabled(g_shopVeh, 0) != 0;
+    bool smoke = N::IsToggleModOn(g_shopVeh, 20) != 0;
+    int  xc    = NormXenon(N::GetVehicleXenonLightColorIndex(g_shopVeh));
+
+    std::vector<std::string> items = { "Xenon Headlights", "Headlight Colour", "Underglow Neons", "Neon Colour", "Tyre Smoke" };
+    std::vector<std::string> badges = {
+        xenon ? "ON" : (std::string("OFF  ") + PriceLabel(PRICE_XENON)),
+        xc < 0 ? "Default" : XENON_NAMES[xc],
+        neons ? "ON" : (std::string("OFF  ") + PriceLabel(PRICE_NEON)),
+        g_neonPending < 0 ? "Pick colour" : NEON_PRESETS[g_neonPending].name,
+        smoke ? "ON" : (std::string("OFF  ") + PriceLabel(PRICE_SMOKE))
+    };
+
+    Nav(in, (int)items.size(), g_subIdx);
+    int delta = in.right ? 1 : (in.left ? -1 : 0);
+    if (delta != 0) {
+        Sfx("NAV_LEFT_RIGHT");
+        if (g_subIdx == 1) {
+            xc += delta;
+            if (xc < -1) xc = 12;
+            if (xc > 12) xc = -1;
+            N::SetVehicleXenonLightsColor(g_shopVeh, xc < 0 ? 255 : xc);   // live preview, reverted on Back
+        } else if (g_subIdx == 3) {
+            if (g_neonPending < 0) g_neonPending = (delta > 0) ? 0 : 6;
+            else g_neonPending = (g_neonPending + delta + 7) % 7;          // pending only - applied when bought
+        }
+    }
+
+    if (in.enter) {
+        if (g_subIdx == 0) {
+            bool want = !xenon;
+            if (!want || TryCharge(PRICE_XENON)) { N::ToggleVehicleMod(g_shopVeh, 22, want); g_base.xenon = want; }
+        } else if (g_subIdx == 1) {
+            if (xc == g_base.xenonCol) Sfx("ERROR");
+            else if (TryCharge(PRICE_XENON_COL)) g_base.xenonCol = xc;
+        } else if (g_subIdx == 2) {
+            bool want = !neons;
+            if (!want || TryCharge(PRICE_NEON)) {
+                for (int i = 0; i < 4; ++i) { N::SetVehicleNeonLightEnabled(g_shopVeh, i, want); g_base.neon[i] = want; }
+            }
+        } else if (g_subIdx == 3) {
+            if (g_neonPending < 0 || g_neonPending == g_neonApplied) Sfx("ERROR");
+            else if (TryCharge(PRICE_NEON_COL)) {
+                const NamedRGB& n = NEON_PRESETS[g_neonPending];
+                N::SetVehicleNeonLightsColour(g_shopVeh, n.r, n.g, n.b);
+                g_neonApplied = g_neonPending;
+            }
+        } else if (g_subIdx == 4) {
+            bool want = !smoke;
+            if (!want || TryCharge(PRICE_SMOKE)) { N::ToggleVehicleMod(g_shopVeh, 20, want); g_base.smoke = want; }
+        }
+    }
+    if (in.back) { GoBackToMain(); return; }
+    DrawMenuUI("LIGHTS & NEONS", items, badges, g_subIdx);
+}
+
+static void ScreenPlates(const Input& in) {
+    int cur = N::GetVehicleNumberPlateTextIndex(g_shopVeh);
+    std::vector<std::string> items, badges;
+    for (int i = 0; i < 6; ++i) {
+        items.push_back(PLATE_NAMES[i]);
+        badges.push_back(g_base.plate == i ? "[INSTALLED]" : PriceLabel(PRICE_PLATE));
+    }
+    if (Nav(in, 6, g_subIdx)) N::SetVehicleNumberPlateTextIndex(g_shopVeh, g_subIdx);
+    if (in.enter) {
+        if (cur == g_base.plate) Sfx("ERROR");
+        else if (TryCharge(PRICE_PLATE)) g_base.plate = cur;
+        else { N::SetVehicleNumberPlateTextIndex(g_shopVeh, g_base.plate); g_subIdx = g_base.plate; }
+    }
+    if (in.back) { GoBackToMain(); return; }
+    DrawMenuUI("LICENSE PLATES", items, badges, g_subIdx);
+}
+
+static void ScreenTint(const Input& in) {
+    int cur = N::GetVehicleWindowTint(g_shopVeh);
+    std::vector<std::string> items, badges;
+    for (int i = 0; i < 6; ++i) {
+        items.push_back(TINT_NAMES[i]);
+        badges.push_back(g_base.tint == i ? "[INSTALLED]" : PriceLabel(PRICE_TINT));
+    }
+    if (Nav(in, 6, g_subIdx)) N::SetVehicleWindowTint(g_shopVeh, g_subIdx);
+    if (in.enter) {
+        if (cur == g_base.tint) Sfx("ERROR");
+        else if (TryCharge(PRICE_TINT)) g_base.tint = cur;
+        else { N::SetVehicleWindowTint(g_shopVeh, g_base.tint); g_subIdx = g_base.tint; }
+    }
+    if (in.back) { GoBackToMain(); return; }
+    DrawMenuUI("WINDOW TINT", items, badges, g_subIdx);
+}
+
+static void ProcessShopMenu() {
+    N::DisableAllControlActions(0);
+    N::DisplayRadar(FALSE);
+
+    if (!g_shopVeh || !N::DoesEntityExist(g_shopVeh)) { EmergencyCleanup(); return; }
+
+    Input in = ReadInput();
+    switch (g_screen) {
+    case SC_MAIN:    ScreenMain(in);    break;
+    case SC_GROUP:   ScreenGroup(in);   break;
+    case SC_MODS:    ScreenMods(in);    break;
+    case SC_COLOURS: ScreenColours(in); break;
+    case SC_WHEELS:  ScreenWheels(in);  break;
+    case SC_LIGHTS:  ScreenLights(in);  break;
+    case SC_PLATES:  ScreenPlates(in);  break;
+    case SC_TINT:    ScreenTint(in);    break;
+    }
+}
+
+// ============================================================================
+// MAIN SCRIPT ENTRY POINT
 // ============================================================================
 void ScriptMain() {
-    Bennys::MapManager mapMgr;
-    Bennys::BennysWorkshop shop;
+    g_logPath = ModDir() + "BennysSP.log";
+    if (Cfg::kLog) { std::ofstream clr(g_logPath.c_str(), std::ios::trunc); }
+    Log("[Boot] ScriptMain started.");
+    InitBuildInfo();
+    if (g_exe.ok && !g_exe.enhanced && g_exe.build < 350) {
+        Log("[Boot] This game build predates the Lowriders DLC (1.0.350), so Benny's cannot exist. Script disabled.");
+        return;
+    }
+
+    while (N::GetIsLoadingScreenActive() || !N::IsPlayerPlaying(N::PlayerId()) || !N::DoesEntityExist(N::PlayerPedId())) {
+        WAIT(250);
+    }
+    WAIT(2000);
+
+    Log("[Boot] Story mode ready.");
+    RestartLoader("startup");
+    Notify("~r~Benny's Original Motor Works~s~ ready. ~y~F10~s~ = map diagnostic, ~y~F9~s~ = restart the map loader.");
 
     while (true) {
-        Ped ped = Nat::PLAYER_PED_ID();
-        if (Nat::DOES_ENTITY_EXIST(ped) && !Nat::IS_ENTITY_DEAD(ped)) {
-            Vector3 pos = Nat::GET_ENTITY_COORDS(ped, TRUE);
-            mapMgr.UpdateNearShop(pos, shop.isOpen);
+        if (GetAsyncKeyState(VK_F10) & 1) DumpDiagnostics(true);
+        if (GetAsyncKeyState(VK_F9) & 1) { RestartLoader("F9 pressed"); Notify("Benny's map loader restarted (see BennysSP.log)."); }
 
-            if (shop.isOpen) {
-                shop.Tick();
-            } else if (Nat::GET_GAME_TIMER() > shop.exitCooldownUntil) {
-                float distToBay = Bennys::Dist3D(pos, Bennys::SHOP_X, Bennys::SHOP_Y, Bennys::SHOP_Z);
-                if (distToBay < 6.0f && Nat::IS_PED_IN_ANY_VEHICLE(ped, FALSE)) {
-                    Vehicle v = Nat::GET_VEHICLE_PED_IS_IN(ped, FALSE);
-                    if (Nat::DOES_ENTITY_EXIST(v) && !Nat::IS_ENTITY_DEAD(v) && Nat::GET_PED_IN_VEHICLE_SEAT(v, -1) == ped) {
-                        Hash vModel = Nat::GET_ENTITY_MODEL(v);
-                        int vClass = Nat::GET_VEHICLE_CLASS(v);
-                        bool validType = (Nat::IS_THIS_MODEL_A_CAR(vModel) || Nat::IS_THIS_MODEL_A_BIKE(vModel) || Nat::IS_THIS_MODEL_A_QUADBIKE(vModel))
-                                         && vClass != 13 && vClass != 14 && vClass != 15 && vClass != 16 && vClass != 21;
-                        if (validType) {
-                            if (Nat::GET_ENTITY_SPEED(v) < 6.0f) {
-                                shop.Open(v);
-                            } else {
-                                Bennys::ShowHelpText("Slow down to enter ~y~Benny's Original Motor Works~s~.");
-                            }
-                        }
+        // A new loading screen means a new session: forget what we saw so the checks run again.
+        bool loadingNow = N::GetIsLoadingScreenActive() != 0;
+        if (g_wasLoading && !loadingNow) {
+            ++g_loadCycle;
+            g_bennysDoorSeen = false; g_probeWarned = false; g_nearSince = 0; g_door = 0;
+            Log("[Boot] Loading screen finished (load #" + std::to_string(g_loadCycle) + ").");
+            RestartLoader("a loading screen finished");
+        }
+        g_wasLoading = loadingNow;
+        LoaderTick();
+
+        EnsureBlip();
+
+        Ped ped = N::PlayerPedId();
+        if (g_inShop && !N::IsPlayerPlaying(N::PlayerId())) EmergencyCleanup();
+
+        if (N::DoesEntityExist(ped)) {
+            Vector3 pos = N::GetEntityCoords(ped, TRUE);
+            UpdateGarageShutter(pos);
+            ProbeBennysMap(pos);
+
+            if (g_inShop) {
+                ProcessShopMenu();
+            } else if (GetTickCount() > g_exitCooldown && N::IsPedInAnyVehicle(ped, FALSE)) {
+                Vehicle veh = N::GetVehiclePedIsIn(ped, FALSE);
+                if (N::GetPedInVehicleSeat(veh, -1) == ped && Dist(pos, SHOP_ENTER_POS) < 4.5f) {
+                    N::BeginTextCommandDisplayHelp("STRING");
+                    N::AddTextComponentString("Press ~INPUT_CONTEXT~ to enter ~r~Benny's Original Motor Works~s~.");
+                    N::EndTextCommandDisplayHelp(0, FALSE, FALSE, -1);
+
+                    if (N::IsControlJustPressed(0, 51)) {
+                        std::string why;
+                        if (CanEnterWith(veh, why)) EnterBennysWorkshop(veh);
+                        else { Notify(("~r~" + why).c_str()); Sfx("ERROR"); Log("[Entry] refused: " + why); }
                     }
                 }
             }
-        } else if (shop.isOpen) {
-            shop.Close(false);
         }
 
         WAIT(0);
