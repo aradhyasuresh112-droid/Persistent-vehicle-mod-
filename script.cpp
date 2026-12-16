@@ -1,23 +1,29 @@
 // ============================================================================
-// PARKOUR  -  GTA IV style ledge grab, ScriptHookV .asi for GTA V
+// SEATS  -  sit on benches, walls, ledges and more, ScriptHookV .asi for GTA V
 //
-// Inspired by "ParkourIV" by jedijosh920 (gta5-mods.com/scripts/parkouriv). This is a fresh,
-// native C++ implementation of the described behaviour; no code from that mod is used.
+// A native C++ re-creation of the behaviour described on the "Seats" page by GTAxPRO
+// (gta5-mods.com/scripts/seats). That mod is closed source and its hand-tuned seat list is not
+// public, so none of its code or data is used here: this version gets its seats and its
+// sit-down -> idle -> stand-up animation sequence from the GAME'S OWN sitting scenario points
+// (the ones ambient peds use on benches, ledges, walls, steps and chairs).
 //
-//   While you are in the air (jumping or falling), press JUMP again:
-//   the script looks for the nearest climbable ledge within reach (in front of you and slightly
-//   to the sides), turns you toward it and starts the game's own climb. Keyboard (Space) and
-//   controller (A / X) both work because it listens to the game's JUMP control.
+//   F  (INPUT_ENTER: F on keyboard, Y / Triangle on a pad)
+//        near a seat      -> walk to it, sit down, idle
+//        while sitting    -> stand up
+//   B  (INPUT_SPECIAL_ABILITY_SECONDARY: B on keyboard)  -> show / hide the seat blips
 //
-// There is no .ini and no extra key. The reach and height limits are the constants in
-// namespace Cfg below. Nothing is written to disk unless Cfg::kDebug is turned on.
+//   * Blips (small dots on the minimap) mark bench props within 150 m.
+//   * F is ignored when a vehicle is within 4 m, so you can still get into cars.
+//   * While seated you can look around freely; movement is locked until you stand.
+//   * You stand up automatically if you are hurt, ragdolled, die, enter a cutscene or switch character.
 //
-// How it decides (so you can tune it): from your body it fires horizontal rays at 9 heights
-// (0.3 m ... 2.7 m above your feet) in a few directions. A wall is "climbable" when the rays from
-// the bottom up hit it and a ray above them misses; a short ray straight down just past the wall
-// face then finds the ledge top, which must be flat, between kMinLedge and kMaxLedge above your
-// feet, with head room above it. The game's own climb task does the actual climbing, so whether
-// it accepts a given ledge is up to the game.
+// There is no .ini; the keys and options are the constants in namespace Cfg below.
+// Nothing is written to disk unless Cfg::kDebug is turned on.
+//
+// Honest limits (nothing here could be run in the game while writing it): whether the game offers a
+// sitting scenario at a given spot, and exactly how the animation lines up, is decided by the game's
+// own data and cannot be verified from outside. Benches are found by prop model name; names that do
+// not exist in your game are simply never matched.
 // ============================================================================
 #define NOMINMAX
 #include "script.h"
@@ -27,32 +33,31 @@
 #include "types.h"
 
 #include <windows.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <string>
+#include <vector>
 
 // ============================================================================
 // SETTINGS (compile-time on purpose: no .ini file)
 // ============================================================================
 namespace Cfg {
-    static const float kReachLength  = 1.6f;    // how far from your body a ledge can be grabbed (metres)
-    static const float kMinLedge     = 0.45f;   // lowest ledge worth grabbing, above your feet
-    static const float kMaxLedge     = 2.80f;   // highest ledge you can reach, above your feet
-    static const float kHeadroom     = 1.70f;   // free space needed above the ledge
-    static const DWORD kCooldownMs   = 700;     // after a grab attempt
-    static const DWORD kRetryMs      = 120;     // after an attempt that found nothing
-    static const bool  kDebug        = false;   // true: on-screen messages + ParkourLog.txt next to GTA5.exe
-}
-
-// ============================================================================
-// SAFE VECTOR HELPER (ScriptHookV Vector3 has DWORD padding)
-// ============================================================================
-static inline Vector3 MakeVec3(float x, float y, float z) {
-    Vector3 v{};
-    v.x = x; v.y = y; v.z = z;
-    return v;
+    static const int   kSitControl         = 23;      // INPUT_ENTER   (F / Y)
+    static const int   kBlipControl        = 29;      // INPUT_SPECIAL_ABILITY_SECONDARY (B)
+    static const bool  kBlipsOnAtStart     = true;
+    static const float kBlipRadius         = 150.0f;  // seat blips within this distance
+    static const int   kMaxBlips           = 48;
+    static const float kBenchReach         = 1.9f;    // how near a bench prop counts as "a seat is here"
+    static const float kSeatReach          = 1.6f;    // how near a sitting scenario point counts
+    static const float kUseRadius          = 2.0f;    // radius handed to the game when asking for the nearest seat
+    static const float kVehicleBlock       = 4.0f;    // a vehicle this close means F is left for getting in
+    static const DWORD kApproachTimeoutMs  = 7000;    // give up if the game never starts the sit scenario
+    static const DWORD kStandAnimMs        = 1500;    // controls stay locked this long while standing up
+    static const bool  kDebug              = false;   // true: log + on-screen messages (SeatsLog.txt next to GTA5.exe)
 }
 
 // ============================================================================
@@ -77,44 +82,62 @@ namespace N {
     inline BOOL IsPlayerControlOn(Player p) { return invoke<BOOL>(0x49C32D60007AFA47, p); }
     inline BOOL IsPauseMenuActive() { return invoke<BOOL>(0xB0034A223497FFCB); }
     inline BOOL IsCutsceneActive() { return invoke<BOOL>(0x991251AFC3981F84); }
-    inline BOOL IsControlJustPressed(int pad, int ctrl) { return invoke<BOOL>(0x580417101DDB492F, pad, ctrl); }
 
     inline BOOL DoesEntityExist(Entity e) { return invoke<BOOL>(0x7239B21A38F536BA, e); }
     inline Vector3 GetEntityCoords(Entity e, BOOL alive) { return invoke<Vector3>(0x3FEF770D40960D5A, e, alive); }
-    inline Vector3 GetEntityForwardVector(Entity e) { return invoke<Vector3>(0x0A794A5A57F8DF91, e); }
-    inline float GetEntityHeading(Entity e) { return invoke<float>(0xE83D4F9BA2A38914, e); }
-    inline void SetEntityHeading(Entity e, float h) { invoke<Void>(0x8E2530AA8ADA980E, e, h); }
-    inline float GetHeadingFromVector2D(float dx, float dy) { return invoke<float>(0x2FFB6B224F4B2926, dx, dy); }
+    inline Hash GetEntityModel(Entity e) { return invoke<Hash>(0x9F47B058362C84B5, e); }
+    inline BOOL HasEntityBeenDamagedByAnyPed(Entity e) { return invoke<BOOL>(0x605F5A140F202491, e); }
+    inline void ClearEntityLastDamageEntity(Entity e) { invoke<Void>(0xA72CD9CA74A5ECBA, e); }
 
-    inline BOOL IsPedJumping(Ped p) { return invoke<BOOL>(0xCEDABC5900A0BF97, p); }
-    inline BOOL IsPedFalling(Ped p) { return invoke<BOOL>(0xFB92A102F1C4DFA3, p); }
-    inline BOOL IsPedClimbing(Ped p) { return invoke<BOOL>(0x53E8CB4F48BFE623, p); }
-    inline BOOL IsPedVaulting(Ped p) { return invoke<BOOL>(0x117C70D1F5730B5E, p); }
-    inline BOOL IsPedRagdoll(Ped p) { return invoke<BOOL>(0x47E4E977581C5B55, p); }
-    inline BOOL IsPedSwimming(Ped p) { return invoke<BOOL>(0x9DE327631295B4C2, p); }
+    inline BOOL IsPedOnFoot(Ped p) { return invoke<BOOL>(0x01FEE67DB37F59B2, p); }
     inline BOOL IsPedInAnyVehicle(Ped p, BOOL atGetIn) { return invoke<BOOL>(0x997ABD671D25CA0B, p, atGetIn); }
+    inline BOOL IsPedRagdoll(Ped p) { return invoke<BOOL>(0x47E4E977581C5B55, p); }
     inline BOOL IsPedDeadOrDying(Ped p, BOOL p1) { return invoke<BOOL>(0x3317DEDB88C95038, p, p1); }
-    inline BOOL IsPedInParachuteFreeFall(Ped p) { return invoke<BOOL>(0x7DCE8BDA0F1C1200, p); }
-    inline int GetPedParachuteState(Ped p) { return invoke<int>(0x79CFD9827CC979B6, p); }
-    inline BOOL IsPedInCover(Ped p, BOOL p1) { return invoke<BOOL>(0x60DFD0691A170B88, p, p1); }
-    inline void TaskClimb(Ped p, BOOL unused) { invoke<Void>(0x89D9FCC2435112F1, p, unused); }
-
-    // ray casts (the SDK's names: _CAST_RAY_POINT_TO_POINT / _GET_RAYCAST_RESULT)
-    inline int CastRay(float x1, float y1, float z1, float x2, float y2, float z2, int flags, Entity ignore, int p8) {
-        return invoke<int>(0x377906D8A31E5586, x1, y1, z1, x2, y2, z2, flags, ignore, p8);
-    }
-    inline int GetRaycastResult(int handle, BOOL* hit, Vector3* endCoords, Vector3* normal, Entity* entityHit) {
-        return invoke<int>(0x3D87450E15D98694, handle, hit, endCoords, normal, entityHit);
+    inline BOOL IsPedFalling(Ped p) { return invoke<BOOL>(0xFB92A102F1C4DFA3, p); }
+    inline BOOL IsPedJumping(Ped p) { return invoke<BOOL>(0xCEDABC5900A0BF97, p); }
+    inline BOOL IsPedClimbing(Ped p) { return invoke<BOOL>(0x53E8CB4F48BFE623, p); }
+    inline BOOL IsPedSwimming(Ped p) { return invoke<BOOL>(0x9DE327631295B4C2, p); }
+    inline Vehicle GetClosestVehicle(float x, float y, float z, float radius, Hash model, int flags) {
+        return invoke<Vehicle>(0xF73EB622C4F1689B, x, y, z, radius, model, flags);
     }
 
-    // debug notifications
-    inline void BeginTextCommandThefeedPost(const char* s) { invoke<Void>(0x202709F4C58A0424, s); }
+    // scenarios: the game's own seat points (sit down -> idle -> stand up)
+    inline void TaskUseNearestScenarioToCoord(Ped p, float x, float y, float z, float radius, int duration) {
+        invoke<Void>(0x277F471BA9DB000B, p, x, y, z, radius, duration);
+    }
+    inline BOOL DoesScenarioOfTypeExistInArea(float x, float y, float z, const char* name, float radius, BOOL mustBeFree) {
+        return invoke<BOOL>(0x0A9D0C2A3BBC86C1, x, y, z, name, radius, mustBeFree);
+    }
+    inline BOOL IsPedUsingAnyScenario(Ped p) { return invoke<BOOL>(0x57AB4A3080F85143, p); }
+    inline void ClearPedTasks(Ped p) { invoke<Void>(0xE1EF3C1216AFF2CD, p); }
+
+    // controls
+    inline BOOL IsControlJustPressed(int pad, int ctrl) { return invoke<BOOL>(0x580417101DDB492F, pad, ctrl); }
+    inline void DisableAllControlActions(int pad) { invoke<Void>(0x5F4B6931816E599B, pad); }
+    inline void EnableControlAction(int pad, int ctrl, BOOL enable) { invoke<Void>(0x351220255D64C155, pad, ctrl, enable); }
+
+    // help text + notifications
+    inline void BeginTextCommandDisplayHelp(const char* txt) { invoke<Void>(0x8509B634FBE7DA11, txt); }
+    inline void EndTextCommandDisplayHelp(int shape, BOOL loop, BOOL beep, int dur) { invoke<Void>(0x238FFE5C7B0498A6, shape, loop, beep, dur); }
     inline void AddTextComponentString(const char* s) { invoke<Void>(0x6C188BE134E074AA, s); }
-    inline int EndTextCommandThefeedPostTicker(BOOL isImportant, BOOL bHasTokens) {
-        return invoke<int>(0x2ED7843F8F801023, isImportant, bHasTokens);
-    }
+    inline void BeginTextCommandThefeedPost(const char* s) { invoke<Void>(0x202709F4C58A0424, s); }
+    inline int EndTextCommandThefeedPostTicker(BOOL isImportant, BOOL bHasTokens) { return invoke<int>(0x2ED7843F8F801023, isImportant, bHasTokens); }
+
+    // blips
+    inline Blip AddBlipForCoord(float x, float y, float z) { return invoke<Blip>(0x5A039BB0BCA604B6, x, y, z); }
+    inline void SetBlipSprite(Blip b, int s) { invoke<Void>(0xDF735600A4696DAF, b, s); }
+    inline void SetBlipColour(Blip b, int c) { invoke<Void>(0x03D7FB09E75D6B7E, b, c); }
+    inline void SetBlipScale(Blip b, float s) { invoke<Void>(0xD38744167B2FA257, b, s); }
+    inline void SetBlipAsShortRange(Blip b, BOOL s) { invoke<Void>(0xBE8BE4FE60E27B72, b, s); }
+    inline void BeginTextCommandSetBlipName(const char* s) { invoke<Void>(0xF9113A30DE5C6670, s); }
+    inline void EndTextCommandSetBlipName(Blip b) { invoke<Void>(0xBC38B49BCB83BC9B, b); }
+    inline void RemoveBlip(Blip* b) { invoke<Void>(0x86A652570E5F25DD, b); }
+    inline BOOL DoesBlipExist(Blip b) { return invoke<BOOL>(0xA6DB27D19ECBB7DA, b); }
 }
 
+// ============================================================================
+// HELPERS
+// ============================================================================
 static void Notify(const char* text) {
     if (!Cfg::kDebug) return;
     N::BeginTextCommandThefeedPost("STRING");
@@ -122,149 +145,279 @@ static void Notify(const char* text) {
     N::EndTextCommandThefeedPostTicker(FALSE, TRUE);
 }
 
-// ============================================================================
-// LEDGE DETECTION
-// ============================================================================
-static const int kJumpControl = 22;                      // INPUT_JUMP: Space on keyboard, A / X on a controller
-static const int kRayFlags    = 1 | 2 | 16;              // map + vehicles + objects (not peds)
-static const int kRayCount    = 9;                       // 0.3 m ... 2.7 m above the feet
-static const float kRayStep   = 0.3f;
+static void ShowHelp(const char* text) {
+    N::BeginTextCommandDisplayHelp("STRING");
+    N::AddTextComponentString(text);
+    N::EndTextCommandDisplayHelp(0, FALSE, FALSE, -1);
+}
 
-struct Hit {
-    bool hit = false;
-    float x = 0, y = 0, z = 0;           // where the ray stopped
-    float nx = 0, ny = 0, nz = 0;        // surface normal there
-};
+static inline Vector3 MakeVec3(float x, float y, float z) {
+    Vector3 v{};
+    v.x = x; v.y = y; v.z = z;
+    return v;
+}
 
-// One ray cast. Returns false only if the game could not give a result; "no hit" is a valid result (hit == false).
-static bool CastRay(Ped ignore, float x1, float y1, float z1, float x2, float y2, float z2, Hit& out) {
-    out = Hit();
-    int handle = N::CastRay(x1, y1, z1, x2, y2, z2, kRayFlags, ignore, 7);
-    if (handle == 0) return false;
-    for (int tries = 0; tries < 3; ++tries) {            // bounded wait in case the result is not ready this frame
-        BOOL hit = FALSE;
-        Vector3 end = MakeVec3(0, 0, 0), nrm = MakeVec3(0, 0, 0);
-        Entity ent = 0;
-        int state = N::GetRaycastResult(handle, &hit, &end, &nrm, &ent);
-        if (state == 2) {
-            out.hit = hit != 0;
-            if (out.hit) { out.x = end.x; out.y = end.y; out.z = end.z; out.nx = nrm.x; out.ny = nrm.y; out.nz = nrm.z; }
-            return true;
-        }
-        if (state != 1) return false;
-        WAIT(0);
+static float Dist(const Vector3& a, const Vector3& b) {
+    float dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
+    return std::sqrt(dx * dx + dy * dy + dz * dz);
+}
+
+static bool FiniteCoord(float v) { return v == v && std::fabs(v) < 10000.0f; }
+
+// Jenkins one-at-a-time, the same hash the game uses for model names (so no native call is needed).
+static uint32_t Joaat(const char* s) {
+    uint32_t h = 0;
+    for (; *s; ++s) {
+        h += (uint32_t)(unsigned char)std::tolower((unsigned char)*s);
+        h += h << 10;
+        h ^= h >> 6;
     }
+    h += h << 3;
+    h ^= h >> 11;
+    h += h << 15;
+    return h;
+}
+
+// ============================================================================
+// SEAT DATA
+// ============================================================================
+// Bench-like props (blips + "a seat is here"). Names that do not exist in your game are harmless.
+static const char* const kBenchModels[] = {
+    "prop_bench_01a", "prop_bench_01b", "prop_bench_01c", "prop_bench_02", "prop_bench_03",
+    "prop_bench_04", "prop_bench_05", "prop_bench_06", "prop_bench_07", "prop_bench_08",
+    "prop_bench_09", "prop_bench_10", "prop_bench_11", "prop_wait_bench_01"
+};
+static const int kBenchModelCount = (int)(sizeof(kBenchModels) / sizeof(kBenchModels[0]));
+static uint32_t g_benchHash[sizeof(kBenchModels) / sizeof(kBenchModels[0])];
+
+// The game's own sitting scenarios (benches, bus stops, ledges, walls, steps, chairs).
+static const char* const kSeatScenarios[] = {
+    "PROP_HUMAN_SEAT_BENCH", "PROP_HUMAN_SEAT_BUS_STOP_WAIT", "WORLD_HUMAN_SEAT_LEDGE", "WORLD_HUMAN_SEAT_WALL",
+    "WORLD_HUMAN_SEAT_STEPS", "PROP_HUMAN_SEAT_CHAIR", "PROP_HUMAN_SEAT_ARMCHAIR", "PROP_HUMAN_SEAT_DECKCHAIR"
+};
+static const int kSeatScenarioCount = (int)(sizeof(kSeatScenarios) / sizeof(kSeatScenarios[0]));
+
+static bool IsBenchModel(uint32_t m) {
+    for (int i = 0; i < kBenchModelCount; ++i) if (g_benchHash[i] == m) return true;
     return false;
 }
 
-struct Ledge {
-    float dist = 0;                       // from the body to the wall along the probe direction
-    float wx = 0, wy = 0;                 // point on the wall face
-    float nx = 0, ny = 0;                 // wall normal (horizontal, unit)
-    float topZ = 0;
-};
+struct Bench { int obj; float x, y, z; float d; };
+static std::vector<Bench> g_benches;                      // nearest first, refreshed once a second
 
-// Looks for a climbable ledge in one horizontal direction (dx, dy must be a unit vector).
-static bool ProbeDirection(Ped ped, float px, float py, float feetZ, float dx, float dy, Ledge& out) {
-    Hit rays[kRayCount];
-    for (int i = 0; i < kRayCount; ++i) {
-        float z = feetZ + kRayStep * (float)(i + 1);
-        if (!CastRay(ped, px, py, z, px + dx * Cfg::kReachLength, py + dy * Cfg::kReachLength, z, rays[i])) return false;
+struct SeatBlip { int obj; Blip blip; };
+static std::vector<SeatBlip> g_blips;
+static bool g_showBlips = Cfg::kBlipsOnAtStart;
+
+// ============================================================================
+// BENCH SCAN + BLIPS
+// ============================================================================
+static void ScanBenches(const Vector3& pp) {
+    static int pool[4096];
+    int n = worldGetAllObjects(pool, 4096);
+    if (n < 0) n = 0;
+    if (n > 4096) n = 4096;
+    g_benches.clear();
+    for (int i = 0; i < n; ++i) {
+        int obj = pool[i];
+        if (!obj || !N::DoesEntityExist(obj)) continue;
+        if (!IsBenchModel((uint32_t)N::GetEntityModel(obj))) continue;
+        Vector3 p = N::GetEntityCoords(obj, TRUE);
+        if (!FiniteCoord(p.x) || !FiniteCoord(p.y) || !FiniteCoord(p.z)) continue;
+        float d = Dist(pp, p);
+        if (d > Cfg::kBlipRadius) continue;
+        Bench b; b.obj = obj; b.x = p.x; b.y = p.y; b.z = p.z; b.d = d;
+        g_benches.push_back(b);
     }
+    std::sort(g_benches.begin(), g_benches.end(), [](const Bench& a, const Bench& b) { return a.d < b.d; });
+    if ((int)g_benches.size() > Cfg::kMaxBlips * 2) g_benches.resize((size_t)Cfg::kMaxBlips * 2);
+}
 
-    // the wall must start low (one of the three lowest rays), then continue upward without a gap...
-    int first = -1;
-    for (int i = 0; i < 3; ++i) if (rays[i].hit) { first = i; break; }
-    if (first < 0) return false;
-    int last = first;
-    while (last + 1 < kRayCount && rays[last + 1].hit) ++last;
-    if (last + 1 >= kRayCount) return false;             // ...and must end below the top ray, otherwise it is too tall
+static void RemoveAllBlips() {
+    for (size_t i = 0; i < g_blips.size(); ++i) {
+        if (g_blips[i].blip && N::DoesBlipExist(g_blips[i].blip)) { Blip b = g_blips[i].blip; N::RemoveBlip(&b); }
+    }
+    g_blips.clear();
+}
 
-    const Hit& w = rays[last];
-    if (std::fabs(w.nz) > 0.5f) return false;            // not a wall (floor / slope)
-    float nl = std::sqrt(w.nx * w.nx + w.ny * w.ny);
-    if (nl < 0.3f) return false;
-    float nx = w.nx / nl, ny = w.ny / nl;
+static void SyncBlips() {
+    if (!g_showBlips) { RemoveAllBlips(); return; }
+    // drop blips whose bench is no longer in the list (out of range / streamed out)
+    for (size_t i = 0; i < g_blips.size();) {
+        bool keep = false;
+        for (size_t k = 0; k < g_benches.size() && (int)k < Cfg::kMaxBlips; ++k) if (g_benches[k].obj == g_blips[i].obj) { keep = true; break; }
+        if (keep && g_blips[i].blip && N::DoesBlipExist(g_blips[i].blip)) { ++i; continue; }
+        if (g_blips[i].blip && N::DoesBlipExist(g_blips[i].blip)) { Blip b = g_blips[i].blip; N::RemoveBlip(&b); }
+        g_blips.erase(g_blips.begin() + (long)i);
+    }
+    // add blips for new benches
+    for (size_t k = 0; k < g_benches.size() && (int)k < Cfg::kMaxBlips; ++k) {
+        const Bench& b = g_benches[k];
+        bool have = false;
+        for (size_t i = 0; i < g_blips.size(); ++i) if (g_blips[i].obj == b.obj) { have = true; break; }
+        if (have || (int)g_blips.size() >= Cfg::kMaxBlips) continue;
+        Blip bl = N::AddBlipForCoord(b.x, b.y, b.z);
+        if (!bl) continue;
+        N::SetBlipSprite(bl, 1);
+        N::SetBlipColour(bl, 3);
+        N::SetBlipScale(bl, 0.55f);
+        N::SetBlipAsShortRange(bl, TRUE);
+        N::BeginTextCommandSetBlipName("STRING");
+        N::AddTextComponentString("Seat");
+        N::EndTextCommandSetBlipName(bl);
+        SeatBlip sb; sb.obj = b.obj; sb.blip = bl;
+        g_blips.push_back(sb);
+    }
+}
 
-    // find the ledge top: a short ray straight down just inside the wall face
-    float hk = kRayStep * (float)(last + 1);             // height of the highest ray that hit
-    float sx = w.x - nx * 0.10f, sy = w.y - ny * 0.10f;
-    Hit top;
-    if (!CastRay(ped, sx, sy, feetZ + hk + kRayStep + 0.15f, sx, sy, feetZ + hk - 0.10f, top)) return false;
-    if (!top.hit || top.nz < 0.6f) return false;         // nothing flat to stand on
-    float ledgeH = top.z - feetZ;
-    if (ledgeH < Cfg::kMinLedge || ledgeH > Cfg::kMaxLedge) return false;
+// ============================================================================
+// SITTING STATE MACHINE
+// ============================================================================
+enum State { ST_IDLE, ST_GOING, ST_SEATED, ST_STANDING };
+static State  g_state = ST_IDLE;
+static DWORD  g_stateSince = 0, g_usingSince = 0, g_notUsingSince = 0;
+static Ped    g_ped = 0;
+static bool   g_seatHere = false;                         // a seat is within reach right now (updated 4x a second)
 
-    // head room above the ledge
-    Hit up;
-    if (!CastRay(ped, sx, sy, top.z + 0.05f, sx, sy, top.z + Cfg::kHeadroom, up)) return false;
-    if (up.hit) return false;
+static void SetState(State s, DWORD now) {
+    g_state = s;
+    g_stateSince = now;
+    g_usingSince = 0;
+    g_notUsingSince = 0;
+}
 
-    float ddx = w.x - px, ddy = w.y - py;
-    out.dist = std::sqrt(ddx * ddx + ddy * ddy);
-    out.wx = w.x; out.wy = w.y; out.nx = nx; out.ny = ny; out.topZ = top.z;
+// Movement and actions are locked while sitting; looking around, F, B, pause and the character wheel stay available.
+static void LockControls() {
+    N::DisableAllControlActions(0);
+    static const int allowed[] = { 1, 2, 19, 23, 29, 199, 200 };
+    for (size_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]); ++i) N::EnableControlAction(0, allowed[i], TRUE);
+}
+
+static bool SeatNearby(const Vector3& pp) {
+    for (size_t i = 0; i < g_benches.size(); ++i) {
+        const Bench& b = g_benches[i];
+        if (b.d > Cfg::kBenchReach + 3.0f) break;                       // sorted by (older) distance: the rest are far
+        float dx = b.x - pp.x, dy = b.y - pp.y, dz = b.z - pp.z;
+        if (std::sqrt(dx * dx + dy * dy) <= Cfg::kBenchReach && std::fabs(dz) < 1.6f) return true;
+    }
+    for (int i = 0; i < kSeatScenarioCount; ++i)
+        if (N::DoesScenarioOfTypeExistInArea(pp.x, pp.y, pp.z, kSeatScenarios[i], Cfg::kSeatReach, TRUE)) return true;
+    return false;
+}
+
+static bool CanSitNow(Ped ped, Player pl) {
+    if (!N::IsPlayerControlOn(pl) || N::IsPauseMenuActive() || N::IsCutsceneActive()) return false;
+    if (!N::IsPedOnFoot(ped) || N::IsPedInAnyVehicle(ped, FALSE) || N::IsPedRagdoll(ped) || N::IsPedDeadOrDying(ped, TRUE)) return false;
+    if (N::IsPedFalling(ped) || N::IsPedJumping(ped) || N::IsPedClimbing(ped) || N::IsPedSwimming(ped)) return false;
     return true;
 }
 
-// ============================================================================
-// THE GRAB
-// ============================================================================
-static DWORD g_nextTry = 0;
-
-static bool CanAttempt(Ped ped) {
-    if (N::IsPedInAnyVehicle(ped, FALSE) || N::IsPedRagdoll(ped) || N::IsPedSwimming(ped)) return false;
-    if (N::IsPedClimbing(ped) || N::IsPedVaulting(ped) || N::IsPedDeadOrDying(ped, TRUE)) return false;
-    if (N::IsPedInCover(ped, FALSE) || N::IsPedInParachuteFreeFall(ped)) return false;
-    if (N::GetPedParachuteState(ped) != -1) return false;                  // skydiving / parachuting: jump means something else
-    return N::IsPedJumping(ped) || N::IsPedFalling(ped);                   // only while airborne
+// Something happened that should end the sit (hurt, ragdoll, dead, cutscene ...).
+static bool ShouldAbort(Ped ped, Player pl) {
+    if (!N::DoesEntityExist(ped) || N::IsPedDeadOrDying(ped, TRUE) || N::IsPedRagdoll(ped) || N::IsPedInAnyVehicle(ped, FALSE)) return true;
+    if (!N::IsPlayerControlOn(pl) || N::IsCutsceneActive()) return true;
+    if (N::HasEntityBeenDamagedByAnyPed(ped)) { N::ClearEntityLastDamageEntity(ped); return true; }
+    return false;
 }
 
-static void TryLedgeGrab(Ped ped, DWORD now) {
-    Vector3 p = N::GetEntityCoords(ped, TRUE);
-    Vector3 f = N::GetEntityForwardVector(ped);
-    float fl = std::sqrt(f.x * f.x + f.y * f.y);
-    if (!(fl > 0.01f) || !(std::fabs(p.x) < 10000.0f) || !(std::fabs(p.y) < 10000.0f) || !(std::fabs(p.z) < 10000.0f)) return;
-    float fx = f.x / fl, fy = f.y / fl;
-    float feetZ = p.z - 1.0f;                                              // the ped's origin is about 1 m above the soles
+static void StartSit(Ped ped, const Vector3& pp, DWORD now) {
+    Log("[Sit] requested");
+    N::TaskUseNearestScenarioToCoord(ped, pp.x, pp.y, pp.z, Cfg::kUseRadius, -1);      // walk + sit down + idle (no time limit)
+    SetState(ST_GOING, now);
+}
 
-    // nearest ledge: straight ahead first, then to either side
-    static const float kAngles[5] = { 0.0f, 35.0f, -35.0f, 70.0f, -70.0f };
-    bool found = false;
-    Ledge best;
-    for (int a = 0; a < 5; ++a) {
-        float r = kAngles[a] * 3.14159265f / 180.0f;
-        float c = std::cos(r), s = std::sin(r);
-        float dx = fx * c - fy * s, dy = fx * s + fy * c;
-        Ledge l;
-        if (!ProbeDirection(ped, p.x, p.y, feetZ, dx, dy, l)) continue;
-        if (!found || l.dist < best.dist) { best = l; found = true; }
-        if (a == 0) break;                                                 // a ledge straight ahead is always the one you meant
-    }
+static void StartStandUp(Ped ped, DWORD now) {
+    Log("[Sit] standing up");
+    if (N::DoesEntityExist(ped)) N::ClearPedTasks(ped);                                 // the game plays the stand-up
+    SetState(ST_STANDING, now);
+}
 
-    if (!found) { g_nextTry = now + Cfg::kRetryMs; return; }
-
-    // face the wall, then let the game's own climb do the work
-    N::SetEntityHeading(ped, N::GetHeadingFromVector2D(-best.nx, -best.ny));
-    N::TaskClimb(ped, TRUE);
-    g_nextTry = now + Cfg::kCooldownMs;
-
-    char b[160];
-    std::snprintf(b, sizeof(b), "ledge %.2f m away, %.2f m above your feet", (double)best.dist, (double)(best.topZ - feetZ));
-    Log(std::string("[Grab] ") + b);
-    Notify((std::string("~g~Parkour:~s~ ") + b).c_str());
+static void ResetToIdle(DWORD now) {
+    if (g_state != ST_IDLE) Log("[Sit] reset");
+    SetState(ST_IDLE, now);
+    g_seatHere = false;
 }
 
 static void Tick() {
+    DWORD now = GetTickCount();
     Player pl = N::PlayerId();
     Ped ped = N::PlayerPedId();
-    if (!N::DoesEntityExist(ped) || !N::IsPlayerPlaying(pl)) return;
-    if (N::GetIsLoadingScreenActive() || N::IsPlayerSwitchInProgress()) return;
-    if (!N::IsControlJustPressed(0, kJumpControl)) return;                 // act only on the press itself
-    DWORD now = GetTickCount();
-    if (now < g_nextTry) return;
-    if (!N::IsPlayerControlOn(pl) || N::IsPauseMenuActive() || N::IsCutsceneActive()) return;
-    if (!CanAttempt(ped)) return;
-    TryLedgeGrab(ped, now);
+
+    if (!N::DoesEntityExist(ped) || !N::IsPlayerPlaying(pl) || N::GetIsLoadingScreenActive() || N::IsPlayerSwitchInProgress()) {
+        ResetToIdle(now);
+        g_ped = 0;
+        return;
+    }
+    if (ped != g_ped) {                                                   // new character / respawn: start clean
+        if (g_ped != 0) Log("[Sit] player ped changed");
+        g_ped = ped;
+        ResetToIdle(now);
+    }
+
+    static DWORD lastScan = 0, lastSeat = 0;
+    Vector3 pp = N::GetEntityCoords(ped, TRUE);
+    if (!FiniteCoord(pp.x) || !FiniteCoord(pp.y) || !FiniteCoord(pp.z)) return;
+
+    if (now - lastScan >= 1000) { lastScan = now; ScanBenches(pp); SyncBlips(); }
+
+    if (N::IsControlJustPressed(0, Cfg::kBlipControl)) {                  // B
+        g_showBlips = !g_showBlips;
+        SyncBlips();
+        Notify(g_showBlips ? "Seat blips: on" : "Seat blips: off");
+    }
+
+    switch (g_state) {
+    case ST_IDLE: {
+        if (!CanSitNow(ped, pl)) { g_seatHere = false; return; }
+        if (now - lastSeat >= 250) {
+            lastSeat = now;
+            g_seatHere = SeatNearby(pp) && N::GetClosestVehicle(pp.x, pp.y, pp.z, Cfg::kVehicleBlock, 0, 70) == 0;
+        }
+        if (!g_seatHere) return;
+        ShowHelp("Press ~INPUT_ENTER~ to sit down.");
+        if (N::IsControlJustPressed(0, Cfg::kSitControl)) StartSit(ped, pp, now);
+        return;
+    }
+
+    case ST_GOING: {                                                      // walking to the seat / sitting down
+        LockControls();
+        if (ShouldAbort(ped, pl)) { StartStandUp(ped, now); return; }
+        if (N::IsControlJustPressed(0, Cfg::kSitControl)) { StartStandUp(ped, now); return; }     // changed your mind
+        if (N::IsPedUsingAnyScenario(ped)) {
+            if (g_usingSince == 0) g_usingSince = now;
+            g_notUsingSince = 0;
+            if (now - g_usingSince >= 1500) { SetState(ST_SEATED, now); Log("[Sit] seated"); }
+        } else {
+            if (g_notUsingSince == 0) g_notUsingSince = now;
+            if (g_usingSince == 0 && now - g_stateSince >= Cfg::kApproachTimeoutMs) {          // the game never started a seat scenario here
+                Log("[Sit] no seat scenario started; giving up");
+                Notify("Couldn't sit here.");
+                StartStandUp(ped, now);
+            } else if (g_usingSince != 0 && now - g_notUsingSince >= 2000) {
+                SetState(ST_STANDING, now);
+            }
+        }
+        return;
+    }
+
+    case ST_SEATED: {
+        LockControls();
+        if (ShouldAbort(ped, pl)) { StartStandUp(ped, now); return; }
+        ShowHelp("Press ~INPUT_ENTER~ to stand up.");
+        if (N::IsControlJustPressed(0, Cfg::kSitControl)) { StartStandUp(ped, now); return; }
+        if (!N::IsPedUsingAnyScenario(ped)) {                              // the scenario ended on its own
+            if (g_notUsingSince == 0) g_notUsingSince = now;
+            if (now - g_notUsingSince >= 1000) { Log("[Sit] scenario ended"); SetState(ST_STANDING, now); }
+        } else g_notUsingSince = 0;
+        return;
+    }
+
+    case ST_STANDING: {
+        LockControls();
+        if (now - g_stateSince >= Cfg::kStandAnimMs) { ResetToIdle(now); }
+        return;
+    }
+    }
 }
 
 void ScriptMain() {
@@ -273,15 +426,18 @@ void ScriptMain() {
         GetModuleFileNameA(nullptr, buf, MAX_PATH);
         std::string s(buf);
         size_t p = s.find_last_of("\\/");
-        g_logPath = ((p == std::string::npos) ? std::string() : s.substr(0, p + 1)) + "ParkourLog.txt";
+        g_logPath = ((p == std::string::npos) ? std::string() : s.substr(0, p + 1)) + "SeatsLog.txt";
         std::ofstream clr(g_logPath.c_str(), std::ios::trunc);
-        Log("[Boot] Parkour started.");
+        Log("[Boot] Seats started.");
     }
+    for (int i = 0; i < kBenchModelCount; ++i) g_benchHash[i] = Joaat(kBenchModels[i]);
 
+    bool errorLogged = false;
     while (true) {
         try {
             Tick();
-        } catch (...) {                                       // never let a stray C++ exception end the script
+        } catch (...) {                                                    // never let a stray C++ exception end the script
+            if (!errorLogged) { errorLogged = true; Log("[Error] exception caught in the main loop; continuing."); }
         }
         WAIT(0);
     }
