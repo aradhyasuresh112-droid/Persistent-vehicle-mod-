@@ -93,17 +93,3 @@ void ScriptMain()
         WAIT(500);
     }
 }
-
-BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID /*reserved*/)
-{
-    if (reason == DLL_PROCESS_ATTACH)
-    {
-        scriptRegister(module, ScriptMain);
-    }
-    else if (reason == DLL_PROCESS_DETACH)
-    {
-        scriptUnregister(module);
-    }
-
-    return TRUE;
-}
