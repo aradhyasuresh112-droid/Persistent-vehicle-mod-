@@ -8,15 +8,19 @@
 //  Licence: Creative Commons BY-NC-SA 4.0 (credit the author, non-commercial,
 //  share alike). This file is a derivative and uses the same licence.
 //
-//  How it works: the game's own closed window object (v_ilev_mm_windowwc) is
-//  deleted and a new copy of the same model is placed in the open position.
+//  How it works: a copy of the window model (v_ilev_mm_windowwc) is placed in
+//  the open position, then the game's own closed window is deleted.
 //  It never closes (InteriorsV closed it when raining; this does not).
 //
-//  Cost: nothing happens more than once every 5 seconds. Far from the house
-//  it is a single distance check. Near the house, once the window is placed,
-//  it is a single "does the window still exist" check. The delete / create
-//  work only runs when something is actually missing.
+//  Crash safety (v3):
+//   - nothing is touched until Michael's house interior is loaded AND ready
+//   - nothing is touched during cutscenes, character switches, fades or when
+//     the player has no control
+//   - no model requests, no IPL requests and no waiting inside the work step
+//   - the window model must already be loaded, otherwise the step is skipped
+//   - runs once every 5 seconds; one existence check when nothing is missing
 //
+//  Do NOT run this together with InteriorsV: both edit this same window.
 //  A MichaelWindow.log file is written next to GTA5.exe.
 // ============================================================================
 
@@ -39,13 +43,13 @@ const float OLD_X = -802.73333f, OLD_Y = 167.5041f, OLD_Z = 77.5824f;
 // the open window - where it is searched for / created
 const float WIN_X = -801.900024f, WIN_Y = 167.699997f, WIN_Z = 77.580002f;
 const float CREATE_Z = 76.300002f;
-// only active when the player is within 150 m of Michael's house
-const float HOUSE_X = -820.0f, HOUSE_Y = 165.0f, HOUSE_Z = 70.0f;
-const float RANGE2  = 150.0f * 150.0f;
+// a point inside Michael's house (same one InteriorsV uses for the interior)
+const float INT_X = -809.2f, INT_Y = 180.7f, INT_Z = 73.2f;
 
 Object g_window = 0;
-bool   g_inZone = false, g_originalGone = false;
-bool   g_loggedDelete = false, g_loggedFound = false, g_loggedCreate = false, g_loggedFail = false;
+bool   g_originalGone = false;
+bool   g_loggedDelete = false, g_loggedFound = false, g_loggedCreate = false;
+bool   g_loggedNoModel = false, g_loggedFail = false, g_loggedReady = false;
 int    g_faults = 0;
 bool   g_disabled = false;
 
@@ -79,11 +83,17 @@ void LogFault(const char* what)
 }
 
 // ----------------------------------------------------------------------------
-//  Natives (by hash, checked against the repo's natives.h)
+//  Natives (by hash, every hash checked against natives.h)
 // ----------------------------------------------------------------------------
 inline Ped     N_PlayerPed()           { return invoke<Ped>(0xD80958FC74E988A6ULL); }
+inline Player  N_PlayerId()            { return invoke<Player>(0x4F8644AF03D0E0D6ULL); }
 inline bool    N_Exists(Entity e)      { return invoke<BOOL>(0x7239B21A38F536BAULL, e) != 0; }
-inline Vector3 N_Coords(Entity e)      { return invoke<Vector3>(0x3FEF770D40960D5AULL, e, (BOOL)FALSE); }
+inline bool    N_PedDead(Ped p)        { return invoke<BOOL>(0x3317DEDB88C95038ULL, p, (BOOL)TRUE) != 0; }
+inline bool    N_SwitchBusy()          { return invoke<BOOL>(0xD9D2CFFF49FAB35FULL) != 0; }
+inline bool    N_Cutscene()            { return invoke<BOOL>(0xD3C2E180A40F031EULL) != 0; }
+inline bool    N_FadedOut()            { return invoke<BOOL>(0xB16FCE9DDC7BA182ULL) != 0; }
+inline bool    N_ControlOn(Player p)   { return invoke<BOOL>(0x49C32D60007AFA47ULL, p) != 0; }
+inline bool    N_ModelLoaded(Hash m)   { return invoke<BOOL>(0x98A4EB5D89A0C952ULL, m) != 0; }
 
 Object N_ClosestObject(float x, float y, float z, float radius, Hash model)
 {
@@ -100,22 +110,21 @@ bool DeleteWindowAt(float x, float y, float z, float radius)
 	return true;
 }
 
-bool LoadModel(Hash m)
+// Michael's house interior: loaded and ready to be touched?
+bool HouseReady()
 {
-	invoke<Void>(0x963D27A58DF860ACULL, m);                           // REQUEST_MODEL
-	ULONGLONG t0 = GetTickCount64();
-	while (!invoke<BOOL>(0x98A4EB5D89A0C952ULL, m))                   // HAS_MODEL_LOADED
-	{
-		scriptWait(0);
-		if (GetTickCount64() - t0 > 2000) return false;
-	}
-	return true;
+	Interior in = invoke<Interior>(0xB0F7F8663821D9C3ULL, INT_X, INT_Y, INT_Z);   // GET_INTERIOR_AT_COORDS
+	if (in == 0) return false;
+	return invoke<BOOL>(0x6726BDCCC1932F0EULL, in) != 0;                          // IS_INTERIOR_READY
 }
 
-void LoadIPL(const char* ipl)
+// Is it safe to change the world right now?
+bool SafeNow(Ped ped)
 {
-	if (!invoke<BOOL>(0x88A741E44A2B3495ULL, ipl))                    // IS_IPL_ACTIVE
-		invoke<Void>(0x41B4893843BBDB74ULL, ipl);                     // REQUEST_IPL
+	if (!N_Exists(ped) || N_PedDead(ped)) return false;
+	if (N_SwitchBusy() || N_Cutscene() || N_FadedOut()) return false;
+	if (!N_ControlOn(N_PlayerId())) return false;
+	return true;
 }
 
 // ----------------------------------------------------------------------------
@@ -127,14 +136,15 @@ void PlaceWindow()
 
 	if (!N_Exists(w))
 	{
-		if (!LoadModel(WINDOW_MODEL))
+		// No model requests here: the model is loaded while the house is
+		// streamed in. If it is not, just try again in 5 seconds.
+		if (!N_ModelLoaded(WINDOW_MODEL))
 		{
-			if (!g_loggedFail) { g_loggedFail = true; Log("Could not load the window model"); }
+			if (!g_loggedNoModel) { g_loggedNoModel = true; Log("Window model not loaded yet - waiting"); }
 			return;
 		}
 		w = invoke<Object>(0x509D5878EB39E842ULL, WINDOW_MODEL, WIN_X, WIN_Y, CREATE_Z,
 			(BOOL)FALSE, (BOOL)FALSE, (BOOL)FALSE);                   // CREATE_OBJECT
-		invoke<Void>(0xE532F5D78798DAABULL, WINDOW_MODEL);            // SET_MODEL_AS_NO_LONGER_NEEDED
 		if (!N_Exists(w))
 		{
 			if (!g_loggedFail) { g_loggedFail = true; Log("CREATE_OBJECT failed"); }
@@ -159,36 +169,30 @@ void PlaceWindow()
 void Tick()
 {
 	Ped ped = N_PlayerPed();
-	if (!N_Exists(ped)) return;
+	if (!SafeNow(ped)) return;
 
-	Vector3 p = N_Coords(ped);
-	float dx = p.x - HOUSE_X, dy = p.y - HOUSE_Y, dz = p.z - HOUSE_Z;
-
-	if (dx * dx + dy * dy + dz * dz >= RANGE2)
+	// house not streamed in (player far away / still loading): do nothing at all
+	if (!HouseReady())
 	{
-		// far away: nothing to do, the game unloads the objects anyway
-		g_inZone = false;
-		g_originalGone = false;
+		g_originalGone = false;       // it will be back when the house reloads
 		return;
 	}
+	if (!g_loggedReady) { g_loggedReady = true; Log("House interior is ready"); }
 
-	if (!g_inZone)
+	// 1) our open window: one existence check, create it only when missing
+	if (!N_Exists(g_window))
 	{
-		g_inZone = true;
-		g_originalGone = false;
-		LoadIPL("v_michael");
+		g_window = 0;
+		g_originalGone = false;       // the house was reloaded, the closed window is back
+		PlaceWindow();
 	}
 
-	// the game's closed window: try until it has been removed once per visit
-	if (!g_originalGone && DeleteWindowAt(OLD_X, OLD_Y, OLD_Z, 0.15f))
+	// 2) the game's closed window: removed only after ours exists
+	if (N_Exists(g_window) && !g_originalGone && DeleteWindowAt(OLD_X, OLD_Y, OLD_Z, 0.15f))
 	{
 		g_originalGone = true;
 		if (!g_loggedDelete) { g_loggedDelete = true; Log("Removed the original closed window"); }
 	}
-
-	// our open window: one existence check, work only if it is gone
-	if (!N_Exists(g_window))
-		PlaceWindow();
 }
 
 void TickGuarded()
@@ -210,16 +214,16 @@ void TickSafe()
 
 void ScriptMain()
 {
-	scriptWait(1000);
+	scriptWait(3000);
 	LogInit();
-	Log("ScriptMain started");
+	Log("ScriptMain started (v3, crash-safe)");
 
 	while (true)
 	{
 		if (!g_disabled)
 		{
 			TickSafe();
-			if (g_faults > 100) { g_disabled = true; Log("Too many faults - mod disabled"); }
+			if (g_faults > 50) { g_disabled = true; Log("Too many faults - mod disabled"); }
 		}
 		scriptWait(5000);
 	}
