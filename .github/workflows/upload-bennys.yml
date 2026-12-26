@@ -12,7 +12,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Check ZIP file
-        run: test -f 'BennysMotorworks(2).zip'
+        run: test -f 'BennysMotorworks.zip'
 
       - name: Setup .NET
         uses: actions/setup-dotnet@v4
@@ -32,4 +32,4 @@ jobs:
           UNEX_FILECATEGORY: main
           DOTNET_ROLL_FORWARD: Major
         run: |
-          unex upload 2923 'BennysMotorworks(2).zip' -v 1.0
+          unex upload 2923 'BennysMotorworks.zip' -v 1.0
